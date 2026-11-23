@@ -17,6 +17,7 @@ const Record = std.meta.Elem(@FieldType(Document, "records"));
 const Source = std.meta.Elem(@FieldType(@FieldType(Document, "blocks"), "lists"));
 const Domain = struct { id: []const u8, domain: []const u8, action: enum { allow, block } };
 const RecordView = struct { id: []const u8, name: []const u8, type: @FieldType(Record, "type"), ttl: u32, addresses: []const []const u8 };
+const PolicySource = struct { id: []const u8, name: ?[]const u8, status: Service.Health, match_kind: @import("../blocklist/source.zig").Source.MatchKind, matched_domain: []const u8 };
 const SourceView = struct {
     id: []const u8,
     name: ?[]const u8,
@@ -491,7 +492,8 @@ pub const Management = struct {
         const name = try domain.normalize(raw, &buffer);
         const raw_type = (try parameter(a, query, "type")) orelse "A";
         const qtype: u16 = if (eq(raw_type, "A")) 1 else if (eq(raw_type, "AAAA")) 28 else try std.fmt.parseInt(u16, raw_type, 10);
-        var matching: std.ArrayList(membership.Source) = .empty;
+        var matching: std.ArrayList(PolicySource) = .empty;
+        var exact = true;
         var local = false;
         var explicit_block = false;
         var explicit_allow = false;
@@ -511,17 +513,21 @@ pub const Management = struct {
             generation = self.state.lists.generation;
             var entries = self.state.lists.sources.valueIterator();
             while (entries.next()) |entry| {
-                if (!membership.contributes(entry.health) or !@import("../blocklist/index.zig").Index.snapshotContains(entry.snapshot, name)) continue;
-                try matching.append(a, try membership.copySource(a, entry.source.id, entry.source.name, entry.health));
+                if (!entry.source.enabled or !membership.contributes(entry.health)) continue;
+                const match_kind = entry.source.matchKind();
+                const matched = @import("../blocklist/index.zig").Index.snapshotMatch(entry.snapshot, name, match_kind) orelse continue;
+                const copied = try membership.copySource(a, entry.source.id, entry.source.name, entry.health, match_kind);
+                try matching.append(a, .{ .id = copied.id, .name = copied.name, .status = copied.status, .match_kind = match_kind, .matched_domain = try a.dupe(u8, matched) });
+                if (match_kind == .suffix) exact = false;
             }
         }
-        std.mem.sort(membership.Source, matching.items, {}, struct {
-            fn less(_: void, left: membership.Source, right: membership.Source) bool {
+        std.mem.sort(PolicySource, matching.items, {}, struct {
+            fn less(_: void, left: PolicySource, right: PolicySource) bool {
                 return std.mem.lessThan(u8, left.id, right.id);
             }
         }.less);
         const reason: []const u8 = if (explicit_block) "explicit_block" else if (explicit_allow and !local) "explicit_allow" else if (local) "local_record" else if (imported) "imported_blocklist" else "default_forward";
-        return json(a, 200, .{ .name = name, .type = qtype, .decision = decision, .reason = reason, .exact = true, .explicit_block = explicit_block, .explicit_allow = explicit_allow, .imported_block = imported, .local_record = local, .upstream_queried = false, .matching_sources = matching.items, .membership_generation = generation }, self.revision);
+        return json(a, 200, .{ .name = name, .type = qtype, .decision = decision, .reason = reason, .exact = exact, .explicit_block = explicit_block, .explicit_allow = explicit_allow, .imported_block = imported, .local_record = local, .upstream_queried = false, .matching_sources = matching.items, .membership_generation = generation }, self.revision);
     }
 
     fn collection(self: *Management, a: std.mem.Allocator, comptime kind: []const u8, id: ?[]const u8, query: []const u8) !bridge.Response {

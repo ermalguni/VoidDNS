@@ -81,9 +81,9 @@ is distinct from a successfully imported empty list. If a snapshot changes while
 paging, reload the contents rather than combining versions.
 
 Request history and domain summaries show clickable **Lists now** pills, with
-additional memberships behind **+N**. Click a pill to inspect that source's exact
-domain membership, or click a domain to inspect current policy, explicit rules,
-local records, and containing active lists. **View requests** opens exact-name
+additional memberships behind **+N**. Click a pill to inspect that source's matching
+rule (the parent name for suffix matches), or click a domain to inspect current
+policy, explicit rules, local records, and containing active lists. **View requests** opens exact-name
 history. Filters and domain inspection are URL-addressable.
 
 **Recorded outcome** describes the original request; **Policy now** and list
@@ -585,9 +585,10 @@ Remote protection defaults to [HaGeZi Multi PRO and Threat Intelligence Feeds
 (TIF)](https://github.com/hagezi/dns-blocklists). The example uses the
 [legacy plain-domain lists](https://github.com/hagezi/dns-blocklists-legacy),
 which enumerate known subdomains for exact-match tools. HaGeZi's main
-`wildcard/*-onlydomains.txt` files are parseable, but expect suffix matching;
-using them with VoidDNS misses their intended subdomain coverage. Even the
-expanded legacy lists cannot cover arbitrary or newly generated subdomains.
+`wildcard/*-onlydomains.txt` files require `format: "wildcard_domains"` to cover
+the listed apex and arbitrary subdomains. Existing `domains` sources remain
+exact-only. The example keeps its existing legacy feeds; switching requires
+checking current download sizes and peak import memory first.
 The example downloads these lists directly from GitHub; jsDelivr can reject
 uncached files when the legacy repository exceeds its package-size limit.
 
@@ -611,11 +612,11 @@ native tracker lists can affect legitimate features. The two TikTok native
 variants are alternatives; choose one. DoH blocking does not prevent bypass by
 direct IP or enforce a firewall policy.
 
-Only compatible legacy domain-list variants are included in the HaGeZi catalog.
-Mini variants and specialty content filters are omitted because equivalent
-expanded legacy lists are unavailable. Imported allowlists, IP lists, Adblock
-rules, and suffix/TLD policies are not supported by the current importer and
-exact-name policy.
+The example catalog keeps compatible legacy domain-list variants. Additional
+current HaGeZi plain wildcard-domain feeds can be configured explicitly with
+`wildcard_domains`. Imported allowlists, IP lists, Adblock rules, asterisk wildcard
+syntax, regexes, and RPZ are not supported. Suffix entries may include a bare TLD;
+such an entry blocks that TLD and every name beneath it, so use broad rules carefully.
 
 Each source is limited to 32 MiB after decompression. PRO and TIF measured about
 12.6 MiB and 26.5 MiB respectively when selected on 2026-11-13; future versions
@@ -627,7 +628,7 @@ Additional feeds can overlap with HaGeZi and each other, increasing download
 time, disk space, and import memory usage. Disable a source to stop its DNS
 contribution. Global `blocks.refresh.enabled: false` stops scheduled imports for all lists.
 Failed imports retain compatible saved data indefinitely. Without a snapshot,
-the source is unavailable until a successful import. Matching remains exact.
+the source is unavailable until a successful import. Matching follows each source's declared format.
 Ordinary reload preserves snapshots whose source definitions have not changed.
 
 The file is authoritative, not a seed merged with another store. Apply changes
@@ -653,7 +654,7 @@ move their `blocks` and `allows` sections into the `--config` file.
           "kind": "url",
           "value": "https://example.org/tracking.txt"
         },
-        "format": "domains"
+        "format": "wildcard_domains"
       }
     ],
     "domains": ["blocked.example"]
@@ -678,7 +679,7 @@ Every list requires `id`, `source.kind`, `source.value`, and `format`:
 | `enabled` | Defaults to `true`; disabled sources are validated but not loaded |
 | `source.kind` | `url` or `file` |
 | `source.value` | HTTP/HTTPS URL or filesystem path; URL credentials and fragments are rejected |
-| `format` | Required: `domains` for URLs; `domains` or `hosts` for local files |
+| `format` | Required: `domains` or `wildcard_domains` for URLs; either of those or `hosts` for local files |
 
 Relative file sources resolve against the **configuration file's directory**, not
 the working directory. Relative `--config` paths resolve against the working directory.
@@ -688,25 +689,38 @@ Each list is limited to 32 MiB after decompression. Every source load has a
 
 ### Supported list formats
 
-- URL sources accept only one domain per line, blank lines, and `#` comments.
-  `format: "hosts"` is rejected for URLs, even when disabled. Hosts rows, Adblock
-  rules, HTML, multiple domains on a line, and other invalid content fail the
-  complete import rather than being skipped. No format autodetection is performed.
-- `domains`: one domain per line, for URL or local-file sources.
-- `hosts`: local files only; an IPv4/IPv6 literal followed by one or more domain
-  aliases. The address is ignored: imported names always use the sinkhole policy.
-- Both accept blank lines, CRLF, and `#` comments, including inline comments.
-  Duplicate names are deduplicated. Hosts-format imports ignore customary local
-  aliases such as `localhost`, `localhost.localdomain`, and `ip6-localhost`.
+- URL sources accept `domains` and `wildcard_domains`: one domain per line,
+  blank lines, and `#` comments. `hosts` is rejected for URLs, even when disabled.
+  Hosts rows, Adblock rules, HTML, multiple domains on a line, and other invalid
+  content fail the complete import rather than being skipped. No autodetection.
+- `domains`: exact names, for URL or local-file sources.
+- `wildcard_domains`: the same plain-domain syntax, for URL or local-file sources,
+  but each entry matches its apex and all descendants at DNS label boundaries.
+  Write `example.org`, not `*.example.org`. It matches `example.org`,
+  `www.example.org`, and `a.b.example.org`, but not `badexample.org` or
+  `example.org.evil`.
+- `hosts`: local files only; an IPv4/IPv6 literal followed by one or more exact
+  domain aliases. The address is ignored; imported names use the sinkhole policy.
+- All formats accept blank lines, CRLF, and `#` comments, including inline comments.
+  Duplicate names are deduplicated. Hosts imports ignore customary local aliases
+  such as `localhost`, `localhost.localdomain`, and `ip6-localhost`.
 - Names are ASCII, case-insensitive, with an optional trailing dot. Labels are
   1–63 bytes, total length at most 253 bytes excluding the trailing dot.
   Letters, digits, hyphens, and underscores are accepted; labels cannot start or
   end with a hyphen. Use ASCII punycode for internationalized names.
-- Wildcards, Adblock syntax, URL rules, IP-literal domain entries, and malformed
-  lines are rejected. One malformed line rejects the complete import.
+- Asterisk wildcards, Adblock syntax, URL rules, IP-literal domain entries, and
+  malformed lines are rejected. One malformed line rejects the complete import.
 
-Matching is **exact**, never implicit suffix matching: blocking `example.org`
-does not block `www.example.org`.
+Existing `domains`, `hosts`, explicit allow/block entries, and local records stay
+**exact-only**. Subdomain matching is opt-in through `wildcard_domains`; an exact
+allow for `example.org` does not allow `www.example.org`.
+
+DNS lookup probes the exact RAM index, then the suffix index at the query name
+and successive label boundaries. It allocates nothing and performs no I/O.
+Source snapshots keep their matching kind and independent reference counts, so
+removing a suffix source cannot erase an exact source's membership or vice versa.
+Policy explanations and batch memberships expose the matched rule and match kind;
+snapshot browsing remains a search of stored rule names, not expanded descendants.
 
 ### Precedence and responses
 
@@ -750,11 +764,12 @@ names. The JSON file remains authoritative for definitions, enabled flags,
 explicit rules, and local records. Stored snapshots never recreate deleted JSON
 definitions. DNS policy checks use only the RAM index, never SQLite.
 
-Snapshot database schema 2 migrates schema 1 automatically at startup. It adds
-opaque content versions and an ordered per-source name index for bounded saved
-browsing. The index duplicates names on disk, not in DNS runtime objects. The
-database uses WAL and an independent management reader; keep the database and
-sidecars together when managing persistence.
+Snapshot database schema 3 migrates schemas 1 and 2 automatically at startup.
+Existing sources retain `exact` semantics; new snapshots persist the source's
+`exact` or `suffix` match kind, including empty snapshots. Names remain interned
+across sources. Schema 2's opaque content versions and ordered per-source name
+index support bounded browsing. The database uses WAL and an independent management
+reader; keep the database and sidecars together when managing persistence.
 
 A saved snapshot is eligible only when its source fingerprint matches the active
 definition and import semantic version. The fingerprint covers source kind,

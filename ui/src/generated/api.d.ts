@@ -604,8 +604,11 @@ export interface components {
                 kind: "url" | "file";
                 value: string;
             };
-            /** @enum {unknown} */
-            format: "domains" | "hosts";
+            /**
+             * @description domains and hosts match exact names only; wildcard_domains contains plain domains matching the apex and all label-boundary descendants. URL sources allow domains or wildcard_domains; hosts requires a local file.
+             * @enum {unknown}
+             */
+            format: "domains" | "wildcard_domains" | "hosts";
             /** @description Persistent provenance marker enforced by the server. New/content-changed sources become managed; a client cannot clear the marker on an existing managed source. */
             api_managed?: boolean;
         };
@@ -651,11 +654,16 @@ export interface components {
             api_managed: components["schemas"]["Source"]["api_managed"];
             readonly status: components["schemas"]["SourceHealth"];
         };
-        /** @description An active or degraded source currently containing a requested exact name. */
+        /** @description An active or degraded source currently matching a requested name. */
         MembershipSource: {
             id: string;
             name: string | null;
             status: components["schemas"]["SourceHealth"];
+            /**
+             * @description Suffix rules match the apex and all label-boundary descendants; exact rules match only the stored name.
+             * @enum {string}
+             */
+            match_kind: "exact" | "suffix";
         };
         /** @description Current memberships only. Generation is process-local and must not be used as historical attribution. */
         MembershipMatches: {
@@ -664,6 +672,12 @@ export interface components {
             matches: {
                 domain: string;
                 source_ids: string[];
+                /** @description One nearest matching rule per source. */
+                rules: {
+                    source_id: string;
+                    domain: string;
+                    match_kind: components["schemas"]["MembershipSource"]["match_kind"];
+                }[];
             }[];
         };
         ListDomainPage: {
@@ -671,6 +685,7 @@ export interface components {
             snapshot: {
                 /** @enum {string} */
                 kind: "active" | "saved";
+                match_kind: components["schemas"]["MembershipSource"]["match_kind"];
                 /** @description Opaque content/publication version, not a source-definition fingerprint. */
                 version: string;
                 last_success_at_ms: number | null;
@@ -782,8 +797,8 @@ export interface components {
             decision: "block" | "local" | "forward";
             /** @enum {unknown} */
             reason: "explicit_block" | "explicit_allow" | "local_record" | "imported_blocklist" | "default_forward";
-            /** @constant */
-            exact: true;
+            /** @description False when a contributing imported match is a suffix rule. */
+            exact: boolean;
             /** @default true */
             explicit_block: boolean;
             /** @default true */
@@ -794,8 +809,14 @@ export interface components {
             local_record: boolean;
             /** @constant */
             upstream_queried: false;
-            /** @description Sources currently containing the name, regardless of policy overrides. */
-            matching_sources: components["schemas"]["MembershipSource"][];
+            /** @description Sources currently matching the name and their nearest matching rules, regardless of policy overrides. */
+            matching_sources: {
+                id: string;
+                name: string | null;
+                status: components["schemas"]["SourceHealth"];
+                matched_domain: string;
+                match_kind: components["schemas"]["MembershipSource"]["match_kind"];
+            }[];
             membership_generation: number;
         };
         Cache: {
@@ -813,8 +834,11 @@ export interface components {
                 kind: "url" | "file";
                 value: string;
             };
-            /** @enum {unknown} */
-            format: "domains" | "hosts";
+            /**
+             * @description domains and hosts match exact names only; wildcard_domains contains plain domains matching the apex and all label-boundary descendants. URL sources allow domains or wildcard_domains; hosts requires a local file.
+             * @enum {unknown}
+             */
+            format: "domains" | "wildcard_domains" | "hosts";
             /** @description Persistent provenance marker enforced by the server. New/content-changed sources become managed; a client cannot clear the marker on an existing managed source. */
             api_managed?: boolean;
         };

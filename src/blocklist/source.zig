@@ -8,11 +8,17 @@ pub const Source = struct {
         kind: enum { url, file },
         value: []const u8,
     },
-    format: enum { hosts, domains },
+    format: enum { hosts, domains, wildcard_domains },
     /// Persisted provenance: API-managed definitions never regain operator trust.
     api_managed: bool = false,
     /// Owned runtime policy; deliberately absent from the editable document.
     access: Access = .{},
+
+    pub const MatchKind = enum { exact, suffix };
+
+    pub fn matchKind(self: Source) MatchKind {
+        return if (self.format == .wildcard_domains) .suffix else .exact;
+    }
 
     pub const Access = struct {
         file_root: ?[]const u8 = null,
@@ -74,8 +80,8 @@ pub const Source = struct {
                     return error.UnsupportedUriScheme;
             },
             .url => {
-                // Downloads are always strict domain lists, never hosts or filter rules.
-                if (self.format != .domains) return error.InvalidUrlFormat;
+                // Downloads permit strict domain lists only, never hosts or filter rules.
+                if (self.format == .hosts) return error.InvalidUrlFormat;
                 const uri = std.Uri.parse(self.source.value) catch return error.InvalidSourceLocation;
                 if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https"))
                     return error.UnsupportedUriScheme;
@@ -136,4 +142,20 @@ test "URL sources cannot opt into hosts parsing" {
     try std.testing.expectError(error.InvalidUrlFormat, source.validate());
     source.enabled = false;
     try std.testing.expectError(error.InvalidUrlFormat, source.validate());
+}
+
+test "wildcard domain sources support files and URLs with suffix semantics" {
+    var source: Source = .{
+        .id = "wildcard",
+        .source = .{ .kind = .url, .value = "https://example.test/list" },
+        .format = .wildcard_domains,
+    };
+    try source.validate();
+    try std.testing.expectEqual(Source.MatchKind.suffix, source.matchKind());
+    source.source = .{ .kind = .file, .value = "list.txt" };
+    try source.validate();
+    source.format = .domains;
+    try std.testing.expectEqual(Source.MatchKind.exact, source.matchKind());
+    source.format = .hosts;
+    try std.testing.expectEqual(Source.MatchKind.exact, source.matchKind());
 }

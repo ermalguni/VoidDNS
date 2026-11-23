@@ -3,11 +3,13 @@ import http.client
 import json
 from pathlib import Path
 import socket
+import socketserver
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import quote
 
@@ -46,6 +48,7 @@ def run():
         config.write_text(json.dumps(document))
         database, lists = base / "history.sqlite3", base / "lists.sqlite3"
         proc = None
+        upstream = None
 
         def api(path, method="GET", body=None, etag=None, authenticated=True):
             conn = http.client.HTTPConnection("127.0.0.1", api_port, timeout=5)
@@ -96,13 +99,27 @@ def run():
                 time.sleep(0.025)
             raise AssertionError("operation timeout")
 
-        def blocked(name):
+        def answer(name, tcp=False):
             wire = b"".join(bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\0"
             packet = struct.pack("!6H", 321, 0x100, 1, 0, 0, 0) + wire + struct.pack("!HH", 1, 1)
+            if tcp:
+                with socket.create_connection(("127.0.0.1", dns_port), timeout=2) as sock:
+                    sock.sendall(struct.pack("!H", len(packet)) + packet)
+                    def receive(count):
+                        result = b""
+                        while len(result) < count:
+                            chunk = sock.recv(count - len(result))
+                            assert chunk, "incomplete TCP DNS response"
+                            result += chunk
+                        return result
+                    return receive(struct.unpack("!H", receive(2))[0])
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 sock.settimeout(2)
                 sock.sendto(packet, ("127.0.0.1", dns_port))
-                response = sock.recv(65535)
+                return sock.recv(65535)
+
+        def blocked(name, tcp=False):
+            response = answer(name, tcp)
             return struct.unpack("!H", response[6:8])[0] == 1 and response[-4:] == b"\0\0\0\0"
 
         def imported(name):
@@ -150,8 +167,11 @@ def run():
             membership = matches("COMMON.test.", "common.test", "absent.test")
             assert [s["id"] for s in membership["sources"]] == ["first", "second"]
             assert membership["matches"] == [
-                {"domain": "common.test", "source_ids": ["first", "second"]},
-                {"domain": "absent.test", "source_ids": []},
+                {"domain": "common.test", "source_ids": ["first", "second"], "rules": [
+                    {"source_id": "first", "domain": "common.test", "match_kind": "exact"},
+                    {"source_id": "second", "domain": "common.test", "match_kind": "exact"},
+                ]},
+                {"domain": "absent.test", "source_ids": [], "rules": []},
             ]
             assert matches()["matches"] == [] and matches()["sources"] == []
             assert len(matches(*(["COMMON.test."] * 100))["matches"]) == 1
@@ -238,7 +258,7 @@ def run():
             second.unlink()
             start()
             with sqlite3.connect(lists) as db:
-                assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+                assert db.execute("PRAGMA user_version").fetchone()[0] == 3
             health = source("first")["status"]
             assert health["state"] == "degraded" and health["domain_count"] == 3 and health["last_error"]
             assert blocked("first.test") and blocked("second.test")
@@ -328,11 +348,103 @@ def run():
             await_source(lambda s: s["active_domain_count"] == 1 and s["last_success_at_ms"] > recovered["last_success_at_ms"] and imported("enabled-timer.test"))
             assert blocked("enabled-timer.test") and not imported("manual-only.test")
             stop()
+            # Explicit opt-in suffix rules survive refresh, disable/re-enable,
+            # restart fallback and coexist with exact memberships of the same name.
+            suffix = base / "suffix.txt"
+            suffix.write_text("PARENT.test.\nnested.parent.test\ncommon.test\n")
+            first.write_text("parent.test\n")
+            saved = json.loads(config.read_text())
+            saved["blocks"] = {"refresh": {"enabled": False}, "lists": [
+                {"id": "first", "source": {"kind": "file", "value": "first.txt"}, "format": "domains"},
+            ]}
+            class Upstream(socketserver.BaseRequestHandler):
+                def handle(self):
+                    packet, sock = self.request
+                    response = packet[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + packet[12:]
+                    response += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + b"\xc0\x00\x02\x01"
+                    sock.sendto(response, self.client_address)
+            upstream = socketserver.ThreadingUDPServer(("127.0.0.1", 0), Upstream)
+            threading.Thread(target=upstream.serve_forever, daemon=True).start()
+            saved["upstream"] = {"servers": [{"address": "127.0.0.1", "port": upstream.server_address[1]}], "timeout_ms": 1000}
+            config.write_text(json.dumps(saved))
+            start()
+            assert not blocked("child.parent.test")
+            mutate("/blocklists", "POST", {
+                "id": "suffix", "source": {"kind": "file", "value": "suffix.txt"},
+                "format": "wildcard_domains",
+            })
+            assert source("suffix")["format"] == "wildcard_domains"
+            assert browse("suffix")["items"] == ["common.test", "nested.parent.test", "parent.test"]
+            assert browse("suffix")["snapshot"]["match_kind"] == "suffix"
+            assert browse("first")["snapshot"]["match_kind"] == "exact"
+            assert browse("suffix", "domain=child.parent.test")["items"] == []
+            for name in ("parent.test", "child.parent.test", "deep.child.parent.test", "CHILD.PARENT.test"):
+                assert blocked(name), name
+            assert blocked("child.parent.test", tcp=True)
+            for name in ("badparent.test", "parent.test.evil"):
+                assert not blocked(name) and not imported(name), name
+                assert answer(name)[-4:] == b"\xc0\x00\x02\x01", name
+            match = matches("deep.nested.parent.test")["matches"][0]
+            assert match["source_ids"] == ["suffix"]
+            assert match["rules"] == [{"source_id": "suffix", "domain": "nested.parent.test", "match_kind": "suffix"}]
+            policy = api("/policy/check?name=child.parent.test")[2]
+            assert not policy["exact"] and policy["reason"] == "imported_blocklist"
+            assert policy["matching_sources"][0]["matched_domain"] == "parent.test"
+            assert policy["matching_sources"][0]["match_kind"] == "suffix"
+            assert matches("parent.test")["matches"][0]["source_ids"] == ["first", "suffix"]
+            # Allows and local records keep their existing precedence and remain exact.
+            mutate("/domains", "POST", {"domain": "allowed.parent.test", "action": "allow"})
+            assert api("/policy/check?name=allowed.parent.test")[2]["reason"] == "explicit_allow"
+            assert not blocked("allowed.parent.test") and blocked("child.allowed.parent.test")
+            mutate("/records", "POST", {"name": "local.parent.test", "type": "A", "addresses": ["192.0.2.123"]})
+            assert api("/policy/check?name=local.parent.test")[2]["reason"] == "local_record"
+            assert blocked("child.local.parent.test")
+            mutate("/domains", "POST", {"domain": "local.parent.test", "action": "block"})
+            assert blocked("local.parent.test")
+            # Malformed refresh must keep the complete last-known-good suffix set.
+            suffix.write_text("new.test\n*.invalid.test\n")
+            mutate("/blocklists/suffix/refresh")
+            assert source("suffix")["status"]["state"] == "degraded"
+            assert blocked("child.parent.test") and not imported("new.test")
+            stop()
+            suffix.unlink()
+            start()
+            assert source("suffix")["status"]["state"] == "degraded"
+            assert blocked("child.parent.test")
+            assert browse("suffix", "snapshot=saved")["snapshot"]["match_kind"] == "suffix"
+            # Disabling removes only suffix contributions; exact rows still work.
+            suffix_definition = {
+                "id": "suffix", "enabled": False,
+                "source": {"kind": "file", "value": "suffix.txt"}, "format": "wildcard_domains",
+            }
+            mutate("/blocklists/suffix", "PUT", suffix_definition)
+            assert blocked("parent.test") and not imported("child.parent.test")
+            assert matches("parent.test")["matches"][0]["source_ids"] == ["first"]
+            assert browse("suffix")["snapshot"]["match_kind"] == "suffix"
+            suffix_definition["enabled"] = True
+            mutate("/blocklists/suffix", "PUT", suffix_definition)
+            assert blocked("child.parent.test")
+            mutate("/blocklists/first", "DELETE")
+            assert blocked("parent.test")
+            suffix.write_text("")
+            mutate("/blocklists/suffix/refresh")
+            assert not imported("parent.test") and not imported("child.parent.test")
+            assert browse("suffix")["items"] == [] and browse("suffix")["snapshot"]["match_kind"] == "suffix"
+            # A format change cannot reinterpret incompatible saved snapshots.
+            suffix_definition["format"] = "domains"
+            suffix.unlink()
+            mutate("/blocklists/suffix", "PUT", suffix_definition)
+            assert source("suffix")["status"]["state"] == "unavailable"
+            assert api("/blocklists/suffix/domains?snapshot=saved")[0] == 404
+            stop()
             print("List integration passed: persistence, restart fallback, health, overlap, empty replacement, deletion, definition isolation, and private database.")
         finally:
             if proc and proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            if upstream is not None:
+                upstream.shutdown()
+                upstream.server_close()
 
 
 if __name__ == "__main__":

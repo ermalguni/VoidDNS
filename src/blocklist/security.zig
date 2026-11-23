@@ -159,3 +159,16 @@ test "rooted source opening refuses leaf and intermediate symlinks" {
         } else |_| {}
     }
 }
+
+test "changing exact sources to suffix rules does not preserve operator trust" {
+    const allocator = std.testing.allocator;
+    const document: config.Document = .{ .schema_version = 2, .api = .{ .enabled = false }, .ui = .{ .enabled = false }, .upstream = .{ .servers = &.{.{ .address = "1.1.1.1" }} }, .blocks = .{ .lists = &.{.{ .id = "trusted", .source = .{ .kind = .file, .value = "/operator/list" }, .format = .domains }} } };
+    var diagnostic: config.Diagnostic = .{};
+    var previous = try config.fromDocument(allocator, &document, ".", &diagnostic);
+    defer previous.deinit();
+    var candidate = try config.fromDocument(allocator, &document, ".", &diagnostic);
+    defer candidate.deinit();
+    candidate.definitions.sources.items[0].format = .wildcard_domains;
+    try std.testing.expectError(error.ApiFileSourcesDisabled, validateApiSources(allocator, std.testing.io, &candidate, &previous));
+    try std.testing.expect(candidate.definitions.sources.items[0].api_managed);
+}

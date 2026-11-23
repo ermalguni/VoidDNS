@@ -9,7 +9,7 @@ const log = std.log.scoped(.blocklist);
 var volatile_version = std.atomic.Value(u32).init(1);
 
 /// Mutations run before serving, or under the caller's exclusive publication
-/// lock. Queries borrow immutable state and perform a single RAM hash lookup.
+/// lock. Queries borrow immutable state and probe only RAM exact/suffix maps.
 pub const Service = struct {
     const Entry = struct {
         source: Source,
@@ -60,7 +60,8 @@ pub const Service = struct {
         changes: std.ArrayList(Change) = .empty,
         removals: std.ArrayList([]const u8) = .empty,
         additions: u32 = 0,
-        incoming_names: u32 = 0,
+        incoming_exact_names: u32 = 0,
+        incoming_suffix_names: u32 = 0,
         reserved: bool = false,
         committed: bool = false,
 
@@ -90,7 +91,7 @@ pub const Service = struct {
                 const total = std.math.add(u32, service.sources.count(), self.additions) catch return error.OutOfMemory;
                 try service.sources.ensureTotalCapacity(self.allocator, total);
             }
-            try service.index.reserve(self.incoming_names);
+            try service.index.reserve(self.incoming_exact_names, self.incoming_suffix_names);
             self.reserved = true;
         }
 
@@ -120,7 +121,7 @@ pub const Service = struct {
                         .schedule_policy = if (change.health != null and !old.health.refreshing) null else old.schedule_policy,
                         .next_due_ms = if (change.health != null and !old.health.refreshing) null else old.next_due_ms,
                     };
-                    if (change.snapshot != null) service.index.release(old.snapshot);
+                    if (change.snapshot != null) service.index.release(old.snapshot, old.source.matchKind());
                     if (old.source.name) |name| self.allocator.free(name);
                     self.allocator.free(old.source.source.value);
                     if (old.source.access.file_root) |root| self.allocator.free(root);
@@ -137,7 +138,7 @@ pub const Service = struct {
             }
             for (self.removals.items) |id| {
                 var old = service.sources.fetchRemove(id).?.value;
-                service.index.release(old.snapshot);
+                service.index.release(old.snapshot, old.source.matchKind());
                 old.source.deinit(self.allocator);
             }
             if (self.changed()) service.generation +%= 1;
@@ -159,7 +160,7 @@ pub const Service = struct {
     pub fn deinit(self: *Service) void {
         var entries = self.sources.valueIterator();
         while (entries.next()) |entry| {
-            self.index.release(entry.snapshot);
+            self.index.release(entry.snapshot, entry.source.matchKind());
             entry.source.deinit(self.allocator);
         }
         self.sources.deinit(self.allocator);
@@ -369,11 +370,15 @@ pub const Service = struct {
                 } else {
                     if (!source.enabled) {
                         loaded.names.deinit();
-                        loaded.names = .{ .allocator = self.allocator };
+                        loaded.names = .{ .allocator = self.allocator, .match_kind = source.matchKind() };
                     }
                     change.names = loaded.names;
                     change.snapshot = try Index.prepareSnapshot(self.allocator, &change.names.?);
-                    plan.incoming_names = std.math.add(u32, plan.incoming_names, change.names.?.entries.count()) catch return error.OutOfMemory;
+                    const incoming = if (change.names.?.match_kind == .exact)
+                        &plan.incoming_exact_names
+                    else
+                        &plan.incoming_suffix_names;
+                    incoming.* = std.math.add(u32, incoming.*, change.names.?.entries.count()) catch return error.OutOfMemory;
                 }
                 change.health = loaded.health;
                 change.version = loaded.version;
@@ -415,11 +420,9 @@ pub const Service = struct {
         // Length-prefixed fields avoid delimiter collisions. A version prefix
         // prevents reusing snapshots if import/security semantics change.
         const fields = [_][]const u8{
-            "block-import-v1", @tagName(source.source.kind), source.source.value,
-            @tagName(source.format), if (source.api_managed) "managed" else "operator",
-            if (source.access.allow_private_sources) "private" else "public",
-            if (source.access.file_root != null) "root" else "no-root",
-            source.access.file_root orelse "", resolved_base,
+            "block-import-v1",                                          @tagName(source.source.kind),                      source.source.value,
+            @tagName(source.format),                                    if (source.api_managed) "managed" else "operator", if (source.access.allow_private_sources) "private" else "public",
+            if (source.access.file_root != null) "root" else "no-root", source.access.file_root orelse "",                 resolved_base,
         };
         for (fields) |field| {
             var length: [8]u8 = undefined;
@@ -483,7 +486,7 @@ pub const Service = struct {
         };
         if (entry.schedule_policy) |policy| schedule(entry, io, policy);
         self.generation +%= 1;
-        if (!loaded.reused) self.index.release(old.snapshot);
+        if (!loaded.reused) self.index.release(old.snapshot, old.source.matchKind());
         if (old.source.name) |name| self.allocator.free(name);
         self.allocator.free(old.source.source.value);
         if (old.source.access.file_root) |root| self.allocator.free(root);
@@ -503,7 +506,7 @@ pub const Service = struct {
         entry.version = loaded.version;
         if (!loaded.reused) entry.active_last_success_at_ms = if (entry.source.enabled) loaded.health.last_success_at_ms else null;
         self.generation +%= 1;
-        if (!loaded.reused) self.index.release(old);
+        if (!loaded.reused) self.index.release(old, entry.source.matchKind());
         if (entry.schedule_policy) |policy| schedule(entry, io, policy);
         self.report("refreshed", entry.source, loaded.snapshot.len);
     }
@@ -529,7 +532,7 @@ pub const Service = struct {
         }
         var entry = self.sources.fetchRemove(id).?.value;
         self.report("removed", entry.source, entry.snapshot.len);
-        self.index.release(entry.snapshot);
+        self.index.release(entry.snapshot, entry.source.matchKind());
         entry.source.deinit(self.allocator);
         self.generation +%= 1;
     }
@@ -565,10 +568,10 @@ pub const Service = struct {
         // Disabled sources retain only durable data and health, not DNS names.
         if (!source.enabled) {
             loaded.names.deinit();
-            loaded.names = .{ .allocator = self.allocator };
+            loaded.names = .{ .allocator = self.allocator, .match_kind = source.matchKind() };
         }
         const snapshot = try self.index.acquire(&loaded.names);
-        errdefer self.index.release(snapshot);
+        errdefer self.index.release(snapshot, source.matchKind());
         if (transaction) |*tx| try tx.commit();
         return .{ .snapshot = snapshot, .health = loaded.health, .fingerprint = key, .version = loaded.version };
     }
@@ -618,7 +621,7 @@ pub const Service = struct {
             } };
         }
         if (failure == null) return error.SnapshotMissing;
-        return .{ .names = .{ .allocator = self.allocator }, .health = .{ .state = .unavailable, .last_error = @errorName(failure.?) } };
+        return .{ .names = .{ .allocator = self.allocator, .match_kind = source.matchKind() }, .health = .{ .state = .unavailable, .last_error = @errorName(failure.?) } };
     }
 
     fn fetchNames(self: *const Service, io: std.Io, source: Source, base_dir: []const u8) !parse.Names {
@@ -629,7 +632,8 @@ pub const Service = struct {
 
     fn report(self: *const Service, action: []const u8, source: Source, count: usize) void {
         log.info("source id={s} name={s} {s}: enabled={} domains={d} total_unique={d}", .{
-            source.id, source.name orelse "(unnamed)", action, source.enabled, count, self.index.entries.count(),
+            source.id,                                                                  source.name orelse "(unnamed)", action, source.enabled, count,
+            @as(usize, self.index.entries.count()) + self.index.suffix_entries.count(),
         });
     }
 };
@@ -1111,7 +1115,7 @@ test "durable snapshots reject changed location format security context and reso
     try temporary.dir.createDirPath(io, "other");
     const other = try temporary.dir.realPathFileAlloc(io, "other", allocator);
     defer allocator.free(other);
-    for (0..6) |variant| {
+    for (0..7) |variant| {
         var changed = source;
         switch (variant) {
             0 => changed.source.value = "missing",
@@ -1120,6 +1124,7 @@ test "durable snapshots reject changed location format security context and reso
             3 => changed.access.allow_private_sources = true,
             4 => changed.access.file_root = base,
             5 => {},
+            6 => changed.format = .wildcard_domains,
             else => unreachable,
         }
         var service = Service.init(allocator);
@@ -1458,4 +1463,170 @@ test "failed refresh retains active RAM while reporting newer compatible durable
     try std.testing.expect(service.health(source.id).?.last_success_at_ms == null);
     try std.testing.expect(service.sources.get(source.id).?.active_last_success_at_ms == null);
     try std.testing.expect(!service.contains("active.test"));
+}
+
+test "service replaces exact and suffix formats independently and disables suffix memberships" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const base = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    try temporary.dir.writeFile(io, .{ .sub_path = "list", .data = "example.org\n" });
+    var service = Service.init(allocator);
+    defer service.deinit();
+    var exact: Source = .{ .id = "exact", .source = .{ .kind = .file, .value = "list" }, .format = .domains };
+    var suffix: Source = .{ .id = "suffix", .source = exact.source, .format = .wildcard_domains };
+    try service.add(io, exact, base);
+    try std.testing.expect(!service.contains("child.example.org"));
+    try service.add(io, suffix, base);
+    try std.testing.expect(service.contains("example.org"));
+    try std.testing.expect(service.contains("deep.child.example.org"));
+    try std.testing.expect(!service.contains("badexample.org"));
+    try std.testing.expectEqual(@as(usize, 1), service.index.entries.get("example.org").?);
+    try std.testing.expectEqual(@as(usize, 1), service.index.suffix_entries.get("example.org").?);
+
+    suffix.format = .domains;
+    try service.replace(io, suffix, base);
+    try std.testing.expect(service.contains("example.org"));
+    try std.testing.expect(!service.contains("child.example.org"));
+    try std.testing.expectEqual(@as(usize, 2), service.index.entries.get("example.org").?);
+    try std.testing.expectEqual(@as(u32, 0), service.index.suffix_entries.count());
+    exact.format = .wildcard_domains;
+    try service.replace(io, exact, base);
+    try service.remove(suffix.id);
+    try std.testing.expect(service.contains("deep.child.example.org"));
+    try std.testing.expectEqual(@as(u32, 0), service.index.entries.count());
+
+    try temporary.dir.writeFile(io, .{ .sub_path = "list", .data = "partial.org\n*.invalid.org\n" });
+    try std.testing.expectError(error.InvalidListLine, service.refresh(exact.id, io, base));
+    try std.testing.expect(service.contains("deep.example.org"));
+    try std.testing.expect(!service.contains("partial.org"));
+    try temporary.dir.writeFile(io, .{ .sub_path = "list", .data = "example.org\n" });
+    exact.enabled = false;
+    try service.replace(io, exact, base);
+    try std.testing.expect(!service.contains("example.org"));
+    try std.testing.expectEqual(@as(usize, 1), service.health(exact.id).?.snapshot_domain_count);
+    try std.testing.expectEqual(@as(u32, 0), service.index.suffix_entries.count());
+    exact.enabled = true;
+    try service.replace(io, exact, base);
+    try std.testing.expect(service.contains("deep.example.org"));
+    try service.remove(exact.id);
+    try std.testing.expect(!service.contains("example.org"));
+    try std.testing.expectEqual(@as(u32, 0), service.index.suffix_entries.count());
+}
+
+test "failed mixed-kind plan reserve preserves published data and format metadata" {
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const base = try temporary.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    try temporary.dir.writeFile(io, .{ .sub_path = "list", .data = "example.org\n" });
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var service = Service.init(failing.allocator());
+    defer service.deinit();
+    var source: Source = .{ .id = "same", .source = .{ .kind = .file, .value = "list" }, .format = .domains };
+    try service.add(io, source, base);
+    const old = service.sources.get(source.id).?;
+    source.format = .wildcard_domains;
+    var plan = try service.prepare(io, &.{source}, base, .none);
+    defer plan.deinit();
+    try std.testing.expectEqual(@as(u32, 0), plan.incoming_exact_names);
+    try std.testing.expectEqual(@as(u32, 1), plan.incoming_suffix_names);
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, plan.reserve(&service));
+    try std.testing.expectEqual(old.snapshot.ptr, service.sources.get(source.id).?.snapshot.ptr);
+    try std.testing.expectEqual(Source.MatchKind.exact, service.sources.get(source.id).?.source.matchKind());
+    try std.testing.expect(service.contains("example.org"));
+    try std.testing.expect(!service.contains("child.example.org"));
+    try std.testing.expect(plan.changes.items[0].names.?.entries.contains("example.org"));
+    failing.fail_index = std.math.maxInt(usize);
+    try plan.reserve(&service);
+    failing.fail_index = failing.alloc_index;
+    plan.commit(&service);
+    try std.testing.expect(service.contains("deep.example.org"));
+    try std.testing.expectEqual(@as(u32, 0), service.index.entries.count());
+    try std.testing.expectEqual(@as(usize, 1), service.index.suffix_entries.get("example.org").?);
+}
+
+test "plans transfer suffix memberships between sources before disabling and removing old contributors" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const base = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    try temporary.dir.writeFile(io, .{ .sub_path = "list", .data = "example.org\n" });
+    var service = Service.init(allocator);
+    defer service.deinit();
+    var first: Source = .{ .id = "first", .source = .{ .kind = .file, .value = "list" }, .format = .wildcard_domains };
+    var second = first;
+    second.id = "second";
+    second.enabled = false;
+    var initial = try service.prepare(io, &.{ first, second }, base, .none);
+    defer initial.deinit();
+    try initial.reserve(&service);
+    initial.commit(&service);
+    const shared = service.index.suffix_entries.getKey("example.org").?;
+    first.enabled = false;
+    second.enabled = true;
+    var switched = try service.prepare(io, &.{ first, second }, base, .none);
+    defer switched.deinit();
+    try switched.reserve(&service);
+    switched.commit(&service);
+    try std.testing.expectEqual(shared.ptr, service.index.suffix_entries.getKey("example.org").?.ptr);
+    try std.testing.expect(service.contains("deep.child.example.org"));
+    try std.testing.expectEqual(@as(usize, 1), service.index.suffix_entries.get("example.org").?);
+    var removed = try service.prepare(io, &.{first}, base, .none);
+    defer removed.deinit();
+    try removed.reserve(&service);
+    removed.commit(&service);
+    try std.testing.expect(!service.contains("example.org"));
+    try std.testing.expectEqual(@as(u32, 0), service.index.suffix_entries.count());
+}
+
+test "durable suffix snapshots retain semantics across restarts and disabled imports" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const base = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/lists.db", .{base}, 0);
+    defer allocator.free(path);
+    var source: Source = .{ .id = "suffix", .source = .{ .kind = .file, .value = "list" }, .format = .wildcard_domains };
+    try temporary.dir.writeFile(io, .{ .sub_path = "list", .data = "example.org\n" });
+    {
+        var store = try Store.init(allocator, io, path);
+        defer store.deinit();
+        var service = Service.init(allocator);
+        defer service.deinit();
+        service.store = &store;
+        try service.add(io, source, base);
+        try std.testing.expect(service.contains("child.example.org"));
+    }
+    try temporary.dir.deleteFile(io, "list");
+    var store = try Store.init(allocator, io, path);
+    defer store.deinit();
+    var service = Service.init(allocator);
+    defer service.deinit();
+    service.store = &store;
+    source.enabled = false;
+    try service.add(io, source, base);
+    try std.testing.expect(service.health(source.id).?.state == .degraded);
+    try std.testing.expectEqual(@as(usize, 1), service.health(source.id).?.snapshot_domain_count);
+    try std.testing.expect(!service.contains("example.org"));
+    try std.testing.expectEqual(@as(u32, 0), service.index.suffix_entries.count());
+    source.enabled = true;
+    try service.replace(io, source, base);
+    try std.testing.expect(service.contains("example.org"));
+    try std.testing.expect(service.contains("deep.child.example.org"));
+    try std.testing.expect(!service.contains("badexample.org"));
+    try std.testing.expectEqual(@as(u32, 0), service.index.entries.count());
+    source.format = .domains;
+    try service.replace(io, source, base);
+    try std.testing.expect(service.health(source.id).?.state == .unavailable);
+    try std.testing.expect(!service.contains("example.org"));
+    try std.testing.expectEqual(@as(u32, 0), service.index.suffix_entries.count());
 }
