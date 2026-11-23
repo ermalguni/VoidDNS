@@ -4951,8 +4951,10 @@
             "additionalProperties": false
           },
           "format": {
+            "description": "domains and hosts match exact names only; wildcard_domains contains plain domains matching the apex and all label-boundary descendants. URL sources allow domains or wildcard_domains; hosts requires a local file.",
             "enum": [
               "domains",
+              "wildcard_domains",
               "hosts"
             ]
           },
@@ -5022,13 +5024,14 @@
       },
       "MembershipSource": {
         "type": "object",
-        "description": "An active or degraded source currently containing a requested exact name.",
+        "description": "An active or degraded source currently matching a requested name.",
         "properties": {
           "id": { "type": "string" },
           "name": { "type": ["string", "null"] },
-          "status": { "$ref": "#/components/schemas/SourceHealth" }
+          "status": { "$ref": "#/components/schemas/SourceHealth" },
+          "match_kind": { "type": "string", "enum": ["exact", "suffix"], "description": "Suffix rules match the apex and all label-boundary descendants; exact rules match only the stored name." }
         },
-        "required": ["id", "name", "status"],
+        "required": ["id", "name", "status", "match_kind"],
         "additionalProperties": false
       },
       "MembershipMatches": {
@@ -5044,9 +5047,23 @@
               "type": "object",
               "properties": {
                 "domain": { "type": "string" },
-                "source_ids": { "type": "array", "items": { "type": "string" } }
+                "source_ids": { "type": "array", "items": { "type": "string" } },
+                "rules": {
+                  "type": "array",
+                  "description": "One nearest matching rule per source.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "source_id": { "type": "string" },
+                      "domain": { "type": "string" },
+                      "match_kind": { "$ref": "#/components/schemas/MembershipSource/properties/match_kind" }
+                    },
+                    "required": ["source_id", "domain", "match_kind"],
+                    "additionalProperties": false
+                  }
+                }
               },
-              "required": ["domain", "source_ids"],
+              "required": ["domain", "source_ids", "rules"],
               "additionalProperties": false
             }
           }
@@ -5062,12 +5079,13 @@
             "type": "object",
             "properties": {
               "kind": { "type": "string", "enum": ["active", "saved"] },
+              "match_kind": { "$ref": "#/components/schemas/MembershipSource/properties/match_kind" },
               "version": { "type": "string", "description": "Opaque content/publication version, not a source-definition fingerprint." },
               "last_success_at_ms": { "type": ["integer", "null"] },
               "domain_count": { "type": "integer", "minimum": 0, "description": "Total snapshot membership count, independent of filters." },
               "active": { "type": "boolean", "description": "True only when this content is demonstrably the snapshot currently used by DNS." }
             },
-            "required": ["kind", "version", "last_success_at_ms", "domain_count", "active"],
+            "required": ["kind", "match_kind", "version", "last_success_at_ms", "domain_count", "active"],
             "additionalProperties": false
           },
           "items": { "type": "array", "maxItems": 100, "items": { "type": "string" } },
@@ -5514,7 +5532,8 @@
             ]
           },
           "exact": {
-            "const": true
+            "type": "boolean",
+            "description": "False when a contributing imported match is a suffix rule."
           },
           "explicit_block": {
             "type": "boolean",
@@ -5537,8 +5556,19 @@
           },
           "matching_sources": {
             "type": "array",
-            "items": { "$ref": "#/components/schemas/MembershipSource" },
-            "description": "Sources currently containing the name, regardless of policy overrides."
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "name": { "type": ["string", "null"] },
+                "status": { "$ref": "#/components/schemas/SourceHealth" },
+                "matched_domain": { "type": "string" },
+                "match_kind": { "$ref": "#/components/schemas/MembershipSource/properties/match_kind" }
+              },
+              "required": ["id", "name", "status", "matched_domain", "match_kind"],
+              "additionalProperties": false
+            },
+            "description": "Sources currently matching the name and their nearest matching rules, regardless of policy overrides."
           },
           "membership_generation": { "type": "integer", "minimum": 0 }
         },
@@ -5613,8 +5643,10 @@
             "additionalProperties": false
           },
           "format": {
+            "description": "domains and hosts match exact names only; wildcard_domains contains plain domains matching the apex and all label-boundary descendants. URL sources allow domains or wildcard_domains; hosts requires a local file.",
             "enum": [
               "domains",
+              "wildcard_domains",
               "hosts"
             ]
           },

@@ -146,7 +146,7 @@ function SourceForm({ initial, disabled, busy, onSubmit }: FormProps<Source>) {
         }
         return null;
       },
-      format: (value, values) => values.kind === 'url' && value !== 'domains' ? 'URL sources require domains format.' : null,
+      format: (value, values) => values.kind === 'url' && value === 'hosts' ? 'Hosts format requires a local file.' : null,
     },
   });
   return (
@@ -155,9 +155,9 @@ function SourceForm({ initial, disabled, busy, onSubmit }: FormProps<Source>) {
         <TextInput label="Source ID" required maxLength={128} readOnly={Boolean(initial)} description={initial ? 'Immutable. Create a new source to use a different ID.' : 'A stable identifier: ASCII letters, digits, dots, underscores, and hyphens.'} disabled={busy} {...form.getInputProps('id')} />
         <TextInput label="Display name" description="Optional. Leave blank to use the source ID." maxLength={256} disabled={busy} {...form.getInputProps('name')} />
         <Switch label="Enabled" description="Enabled sources contribute imported block rules." disabled={busy} {...form.getInputProps('enabled', { type: 'checkbox' })} />
-        <Select label="Source kind" required allowDeselect={false} data={[{ value: 'url', label: 'HTTP / HTTPS URL' }, { value: 'file', label: 'Local file' }]} value={form.values.kind} disabled={busy} onChange={(value) => { if (value === 'url' || value === 'file') { form.setFieldValue('kind', value); if (value === 'url') form.setFieldValue('format', 'domains'); } }} />
+        <Select label="Source kind" required allowDeselect={false} data={[{ value: 'url', label: 'HTTP / HTTPS URL' }, { value: 'file', label: 'Local file' }]} value={form.values.kind} disabled={busy} onChange={(value) => { if (value === 'url' || value === 'file') { form.setFieldValue('kind', value); if (value === 'url' && form.values.format === 'hosts') form.setFieldValue('format', 'domains'); } }} />
         <TextInput label={form.values.kind === 'url' ? 'Source URL' : 'File path'} required description={form.values.kind === 'url' ? 'Public HTTP/HTTPS destination. Redirects are rejected.' : 'New or changed files must be relative to the server’s configured api.file_root.'} placeholder={form.values.kind === 'url' ? 'https://example.com/domains.txt' : 'lists/domains.txt'} disabled={busy} {...form.getInputProps('value')} />
-        <Select label="Format" required allowDeselect={false} data={form.values.kind === 'url' ? [{ value: 'domains', label: 'Domain list' }] : [{ value: 'domains', label: 'Domain list' }, { value: 'hosts', label: 'Hosts file' }]} disabled={busy} {...form.getInputProps('format')} />
+        <Select label="Format" required allowDeselect={false} data={[{ value: 'domains', label: 'Domain list · exact' }, { value: 'wildcard_domains', label: 'Wildcard domain list · suffix' }, ...(form.values.kind === 'file' ? [{ value: 'hosts', label: 'Hosts file · exact' }] : [])]} description={form.values.format === 'wildcard_domains' ? 'Each plain domain matches its apex and all subdomains, at label boundaries.' : 'Each imported domain matches only that exact name, not its subdomains.'} disabled={busy} {...form.getInputProps('format')} />
         <Text size="sm" c="dimmed">All sources use the global refresh settings on the Blocklists page, including disabled sources. Saving metadata does not fetch contents. New or content-changed sources import even when disabled, updating saved snapshots without contributing DNS rules.</Text>
         <Button type="submit" disabled={disabled} loading={busy}>{initial ? 'Save source' : 'Create source'}</Button>
       </Stack>

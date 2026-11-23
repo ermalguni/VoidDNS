@@ -6,8 +6,9 @@ import { ApiError, useApi, type Schema } from './api';
 import { ErrorNotice } from './components';
 
 type MembershipSource = Schema<'MembershipSource'>;
+type MatchedSource = MembershipSource & { matched_domain: string };
 type MembershipMatches = Schema<'MembershipMatches'>;
-type MembershipResult = { isError: boolean; isPending: boolean; matches: Map<string, MembershipSource[]> };
+type MembershipResult = { isError: boolean; isPending: boolean; matches: Map<string, MatchedSource[]> };
 const normalize = (name: string) => name.trim().toLowerCase().replace(/\.$/, '');
 
 export function useMemberships(names: (string | null | undefined)[]) {
@@ -17,19 +18,20 @@ export function useMemberships(names: (string | null | undefined)[]) {
   const query = useQuery({ queryKey: ['/blocklists/matches', key], enabled: domains.length > 0, queryFn: () => api.request<MembershipMatches>('/blocklists/matches', 'POST', { domains }), refetchInterval: domains.length ? 30000 : false });
   const matches = useMemo(() => {
     const sources = new Map(query.data?.data.sources.map(source => [source.id, source]));
-    return new Map(query.data?.data.matches.map(match => [match.domain, match.source_ids.flatMap(id => { const source = sources.get(id); return source ? [source] : []; })]));
+    return new Map(query.data?.data.matches.map(match => [match.domain, match.rules.flatMap(rule => { const source = sources.get(rule.source_id); return source ? [{ ...source, matched_domain: rule.domain, match_kind: rule.match_kind }] : []; })]));
   }, [query.data]);
   return { ...query, matches };
 }
 
-export function SourcePills({ domain, sources, window }: { domain: string; sources: MembershipSource[]; window?: URLSearchParams }) {
+export function SourcePills({ domain, sources, window }: { domain: string; sources: MatchedSource[]; window?: URLSearchParams }) {
   const location = useLocation();
-  function pill(source: MembershipSource) {
+  function pill(source: MatchedSource) {
     const label = source.name ? `${source.name} (${source.id})` : source.id;
-    const target = new URLSearchParams({ domain, snapshot: 'active' });
+    const target = new URLSearchParams({ domain: source.matched_domain, snapshot: 'active' });
     const context = window ?? new URLSearchParams(location.search);
     for (const key of ['from', 'to', 'hours']) { const value = context.get(key); if (value) target.set(key, value); }
-    return <Link key={source.id} className="membership-pill" to={`/blocklists/${encodeURIComponent(source.id)}?${target}`} aria-label={`View ${domain} in ${label}${source.status.state === 'degraded' ? ', degraded, serving saved data' : ''}`}>{label}{source.status.state === 'degraded' ? ' · degraded' : ''}</Link>;
+    const rule = `${source.matched_domain} · ${source.match_kind}`;
+    return <Link key={source.id} className="membership-pill" to={`/blocklists/${encodeURIComponent(source.id)}?${target}`} title={`${domain} matches ${rule}`} aria-label={`View ${rule} in ${label}${source.status.state === 'degraded' ? ', degraded, serving saved data' : ''}`}>{label}{source.status.state === 'degraded' ? ' · degraded' : ''}</Link>;
   }
   return <div className="membership-pills" aria-label="Current imported list memberships">{sources.slice(0, 2).map(pill)}{sources.length > 2 ? <details className="membership-more"><summary aria-label={`Show ${sources.length - 2} more current list memberships`}>+{sources.length - 2}</summary><div className="membership-overflow">{sources.slice(2).map(pill)}</div></details> : null}</div>;
 }
@@ -59,7 +61,7 @@ export function requestsForDomain(domain: string, current: URLSearchParams) {
 }
 
 const reasonLabels: Record<Schema<'Policy'>['reason'], string> = {
-  explicit_block: 'Explicit block takes precedence.', explicit_allow: 'Explicit allow bypasses imported blocklists.', local_record: 'A matching local record answers this type.', imported_blocklist: 'Imported blocklist membership blocks this exact name.', default_forward: 'Normal cache or upstream handling applies.',
+  explicit_block: 'Explicit block takes precedence.', explicit_allow: 'Explicit allow bypasses imported blocklists.', local_record: 'A matching local record answers this type.', imported_blocklist: 'An exact or suffix rule in an imported blocklist blocks this name.', default_forward: 'Normal cache or upstream handling applies.',
 };
 
 export function CurrentPolicyResult({ result, revision }: { result: Schema<'Policy'>; revision: string }) {
@@ -74,6 +76,7 @@ export function CurrentPolicyResult({ result, revision }: { result: Schema<'Poli
     <Table><Table.Tbody>{[['Explicit block', result.explicit_block], ['Explicit allow', result.explicit_allow], ['Imported blocklist', result.imported_block], ['Local record for this type', result.local_record]].map(([label, match]) => <Table.Tr key={String(label)}><Table.Th>{label}</Table.Th><Table.Td>{match ? 'Match' : 'No match'}</Table.Td></Table.Tr>)}</Table.Tbody></Table>
     <Text size="sm" fw={600}>Current list memberships</Text>
     {result.matching_sources.length ? <SourcePills domain={result.name} sources={result.matching_sources} /> : <Text size="sm" c="dimmed">No active list match</Text>}
+    {result.matching_sources.map(source => <Text key={source.id} size="sm" style={{ overflowWrap: 'anywhere' }}>{source.name || source.id}: {source.matched_domain} · {source.match_kind === 'suffix' ? 'Suffix — matches the apex and all label-boundary descendants' : 'Exact — matches only this name'}</Text>)}
     <Text size="xs" c="dimmed">Active memberships now, including degraded sources serving saved data. These do not attribute any recorded request outcome.</Text>
     <Divider /><Title order={3} size="h4">Matching local records</Title>
     {records.isPending ? <Skeleton height={50} /> : records.isError ? <ErrorNotice error={records.error} /> : <>{records.data?.filter(record => record !== null).map(record => <div key={record.id}><Text size="sm" fw={600}>{record.type} · TTL {record.ttl}s</Text><Text size="sm">{record.addresses.join(', ')}</Text><Text size="xs" c="dimmed">{(result.type === 1 && record.type === 'A') || (result.type === 28 && record.type === 'AAAA') ? 'Matches selected question type' : 'Does not match selected question type'}</Text></div>)}{records.data?.every(record => record === null) ? <Text size="sm" c="dimmed">No matching A or AAAA record sets.</Text> : null}</>}
