@@ -1,9 +1,11 @@
 const std = @import("std");
 const sqlite = @import("sqlite");
 const Names = @import("../blocklist/parse.zig").Names;
+const Source = @import("../blocklist/source.zig").Source;
 
 /// Imported snapshots have their own database and schema version. JSON remains
 /// authoritative for definitions; these rows describe successful imports only.
+/// Each source has one match kind, so exact and suffix snapshots share interned names.
 pub const Store = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -23,14 +25,14 @@ pub const Store = struct {
         errdefer db.deinit();
         _ = try db.one(i64, "PRAGMA busy_timeout=2000", .{}, .{});
         const version = (try db.one(i64, "PRAGMA user_version", .{}, .{})).?;
-        if (version < 0 or version > 2) return error.UnsupportedListsSchema;
+        if (version < 0 or version > 3) return error.UnsupportedListsSchema;
         const journal = (try db.oneAlloc([]const u8, allocator, "PRAGMA journal_mode=WAL", .{}, .{})).?;
         defer allocator.free(journal);
         if (!std.mem.eql(u8, journal, "wal")) return error.WalUnavailable;
         try db.exec("PRAGMA foreign_keys=ON", .{}, .{});
         try db.exec("BEGIN IMMEDIATE", .{}, .{});
         errdefer rollback(&db);
-        try db.exec("CREATE TABLE IF NOT EXISTS lists(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind='block'),fingerprint TEXT NOT NULL,last_success_at_ms INTEGER NOT NULL,version TEXT NOT NULL,domain_count INTEGER NOT NULL)", .{}, .{});
+        try db.exec("CREATE TABLE IF NOT EXISTS lists(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind='block'),fingerprint TEXT NOT NULL,last_success_at_ms INTEGER NOT NULL,version TEXT NOT NULL,domain_count INTEGER NOT NULL,match_kind TEXT NOT NULL DEFAULT 'exact' CHECK(match_kind IN ('exact','suffix')))", .{}, .{});
         try db.exec("CREATE TABLE IF NOT EXISTS domains(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE)", .{}, .{});
         try db.exec("CREATE TABLE IF NOT EXISTS list_domains(list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,domain_id INTEGER NOT NULL REFERENCES domains(id),name TEXT NOT NULL,PRIMARY KEY(list_id,domain_id)) WITHOUT ROWID", .{}, .{});
         try db.exec("CREATE INDEX IF NOT EXISTS list_domains_domain ON list_domains(domain_id)", .{}, .{});
@@ -41,9 +43,12 @@ pub const Store = struct {
             try db.exec("UPDATE list_domains SET name=(SELECT name FROM domains WHERE id=domain_id)", .{}, .{});
             try db.exec("UPDATE lists SET version=lower(hex(randomblob(16))),domain_count=(SELECT count(*) FROM list_domains WHERE list_id=lists.id)", .{}, .{});
         }
+        if (version == 1 or version == 2) {
+            try db.exec("ALTER TABLE lists ADD COLUMN match_kind TEXT NOT NULL DEFAULT 'exact' CHECK(match_kind IN ('exact','suffix'))", .{}, .{});
+        }
         try db.exec("CREATE UNIQUE INDEX IF NOT EXISTS list_domains_name ON list_domains(list_id,name)", .{}, .{});
         if ((try db.one(i64, "SELECT count(*) FROM lists WHERE kind<>'block'", .{}, .{})).? != 0) return error.UnsupportedListKind;
-        try db.exec("PRAGMA user_version=2", .{}, .{});
+        try db.exec("PRAGMA user_version=3", .{}, .{});
         try db.exec("COMMIT", .{}, .{});
         var reader = try sqlite.Db.init(.{ .mode = .{ .File = path } });
         errdefer reader.deinit();
@@ -100,7 +105,7 @@ pub const Store = struct {
         pub fn replace(self: *Transaction, id: []const u8, kind: []const u8, fingerprint: []const u8, names: *const Names, at_ms: i64) !void {
             if (!std.mem.eql(u8, kind, "block")) return error.UnsupportedListKind;
             const db = &self.store.db;
-            try db.exec("INSERT INTO lists(id,kind,fingerprint,last_success_at_ms,version,domain_count) VALUES(?,?,?,?,lower(hex(randomblob(16))),?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,fingerprint=excluded.fingerprint,last_success_at_ms=excluded.last_success_at_ms,version=excluded.version,domain_count=excluded.domain_count", .{}, .{ id, kind, fingerprint, at_ms, names.entries.count() });
+            try db.exec("INSERT INTO lists(id,kind,fingerprint,last_success_at_ms,version,domain_count,match_kind) VALUES(?,?,?,?,lower(hex(randomblob(16))),?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,fingerprint=excluded.fingerprint,last_success_at_ms=excluded.last_success_at_ms,version=excluded.version,domain_count=excluded.domain_count,match_kind=excluded.match_kind", .{}, .{ id, kind, fingerprint, at_ms, names.entries.count(), @tagName(names.match_kind) });
             try db.exec("DELETE FROM list_domains WHERE list_id=?", .{}, .{id});
             self.memberships_changed = true;
             var domain = try db.prepare("INSERT INTO domains(name) VALUES(?) ON CONFLICT(name) DO NOTHING");
@@ -120,13 +125,16 @@ pub const Store = struct {
         /// from the parser's temporary object. Empty snapshots are real rows.
         pub fn load(self: *Transaction, allocator: std.mem.Allocator, id: []const u8, fingerprint: []const u8) !?Snapshot {
             const db = &self.store.db;
-            const at_ms = try db.one(i64, "SELECT last_success_at_ms FROM lists WHERE id=? AND kind='block' AND fingerprint=?", .{}, .{ id, fingerprint }) orelse return null;
-            const version_text = (try db.oneAlloc([]const u8, allocator, "SELECT version FROM lists WHERE id=?", .{}, .{id})).?;
-            defer allocator.free(version_text);
-            if (version_text.len != 32) return error.InvalidSnapshotVersion;
+            const Meta = struct { last_success_at_ms: i64, version: []const u8, match_kind: []const u8 };
+            const meta = try db.oneAlloc(Meta, allocator, "SELECT last_success_at_ms,version,match_kind FROM lists WHERE id=? AND kind='block' AND fingerprint=?", .{}, .{ id, fingerprint }) orelse return null;
+            defer allocator.free(meta.version);
+            defer allocator.free(meta.match_kind);
+            if (meta.version.len != 32) return error.InvalidSnapshotVersion;
+            const match_kind = std.meta.stringToEnum(Source.MatchKind, meta.match_kind) orelse
+                return error.InvalidSnapshotMatchKind;
             var content_version: [32]u8 = undefined;
-            @memcpy(&content_version, version_text);
-            var names: Names = .{ .allocator = allocator };
+            @memcpy(&content_version, meta.version);
+            var names: Names = .{ .allocator = allocator, .match_kind = match_kind };
             errdefer names.deinit();
             var statement = try db.prepare("SELECT domains.name FROM list_domains JOIN domains ON domains.id=list_domains.domain_id WHERE list_domains.list_id=?");
             defer statement.deinit();
@@ -135,7 +143,7 @@ pub const Store = struct {
                 errdefer allocator.free(name);
                 try names.entries.putNoClobber(allocator, name, {});
             }
-            return .{ .names = names, .last_success_at_ms = at_ms, .version = content_version };
+            return .{ .names = names, .last_success_at_ms = meta.last_success_at_ms, .version = content_version };
         }
 
         pub fn remove(self: *Transaction, id: []const u8) !void {
@@ -172,6 +180,7 @@ pub const Store = struct {
         version: [32]u8,
         last_success_at_ms: i64,
         domain_count: usize,
+        match_kind: Source.MatchKind,
         items: []const []const u8,
     };
 
@@ -186,11 +195,14 @@ pub const Store = struct {
         defer sqlite.c.sqlite3_progress_handler(self.reader.db, 0, null, null);
         try self.reader.exec("BEGIN", .{}, .{});
         defer self.reader.exec("ROLLBACK", .{}, .{}) catch {};
-        const Meta = struct { version: []const u8, last_success_at_ms: i64, domain_count: usize };
-        const meta = try self.reader.oneAlloc(Meta, allocator, "SELECT version,last_success_at_ms,domain_count FROM lists WHERE id=? AND fingerprint=? AND kind='block'", .{}, .{ id, fingerprint }) orelse return null;
+        const Meta = struct { version: []const u8, last_success_at_ms: i64, domain_count: usize, match_kind: []const u8 };
+        const meta = try self.reader.oneAlloc(Meta, allocator, "SELECT version,last_success_at_ms,domain_count,match_kind FROM lists WHERE id=? AND fingerprint=? AND kind='block'", .{}, .{ id, fingerprint }) orelse return null;
         defer allocator.free(meta.version);
+        defer allocator.free(meta.match_kind);
         if (meta.version.len != 32) return error.InvalidSnapshotVersion;
-        var result: Page = .{ .version = undefined, .last_success_at_ms = meta.last_success_at_ms, .domain_count = meta.domain_count, .items = &.{} };
+        const match_kind = std.meta.stringToEnum(Source.MatchKind, meta.match_kind) orelse
+            return error.InvalidSnapshotMatchKind;
+        var result: Page = .{ .version = undefined, .last_success_at_ms = meta.last_success_at_ms, .domain_count = meta.domain_count, .match_kind = match_kind, .items = &.{} };
         @memcpy(&result.version, meta.version);
         var items: std.ArrayList([]const u8) = .empty;
         errdefer {
@@ -288,7 +300,7 @@ test "bounded WAL browsing sees committed snapshots while an import writer is op
     defer store.deinit();
     var old = try @import("../blocklist/parse.zig").parse(allocator, "z.test\ncommon.test\na.test\n", .domains);
     defer old.deinit();
-    var fresh = try @import("../blocklist/parse.zig").parse(allocator, "new.test\n", .domains);
+    var fresh = try @import("../blocklist/parse.zig").parse(allocator, "new.test\n", .wildcard_domains);
     defer fresh.deinit();
     {
         var tx = try store.begin();
@@ -301,6 +313,7 @@ test "bounded WAL browsing sees committed snapshots while an import writer is op
     const a = arena.allocator();
     const first = (try store.browse(a, "source", "compatible", null, null, "", 2)).?;
     try std.testing.expectEqual(@as(usize, 3), first.domain_count);
+    try std.testing.expectEqual(Source.MatchKind.exact, first.match_kind);
     try std.testing.expectEqualStrings("a.test", first.items[0]);
     try std.testing.expectEqualStrings("common.test", first.items[1]);
     const exact = (try store.browse(a, "source", "compatible", "common.test", null, "", 2)).?;
@@ -318,12 +331,14 @@ test "bounded WAL browsing sees committed snapshots while an import writer is op
         // Neither source I/O nor this uncommitted replacement blocks reads.
         const during = (try store.browse(a, "source", "compatible", null, null, "", 2)).?;
         try std.testing.expectEqualStrings(&first.version, &during.version);
+        try std.testing.expectEqual(Source.MatchKind.exact, during.match_kind);
         try std.testing.expectEqualStrings("a.test", during.items[0]);
         try tx.commit();
     }
     const after = (try store.browse(a, "source", "compatible", null, null, "", 2)).?;
     try std.testing.expect(!std.mem.eql(u8, &first.version, &after.version));
     try std.testing.expectEqual(@as(usize, 1), after.domain_count);
+    try std.testing.expectEqual(Source.MatchKind.suffix, after.match_kind);
     try std.testing.expectEqualStrings("new.test", after.items[0]);
 }
 
@@ -353,6 +368,158 @@ test "version one durable databases migrate retained names and content versions"
     defer arena.deinit();
     const saved = (try store.browse(arena.allocator(), "source", "compatible", null, null, "", 1)).?;
     try std.testing.expectEqual(@as(usize, 1), saved.domain_count);
+    try std.testing.expectEqual(Source.MatchKind.exact, saved.match_kind);
     try std.testing.expectEqualStrings("retained.test", saved.items[0]);
-    try std.testing.expectEqual(@as(i64, 2), (try store.db.one(i64, "PRAGMA user_version", .{}, .{})).?);
+    try std.testing.expectEqual(@as(i64, 3), (try store.db.one(i64, "PRAGMA user_version", .{}, .{})).?);
+}
+
+test "version two durable databases preserve exact populated and empty snapshots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const base = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/lists.db", .{base}, 0);
+    defer allocator.free(path);
+    const content_version = "0123456789abcdef0123456789abcdef";
+    {
+        var db = try sqlite.Db.init(.{ .mode = .{ .File = path }, .open_flags = .{ .write = true, .create = true } });
+        defer db.deinit();
+        try db.exec("CREATE TABLE lists(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind='block'),fingerprint TEXT NOT NULL,last_success_at_ms INTEGER NOT NULL,version TEXT NOT NULL,domain_count INTEGER NOT NULL)", .{}, .{});
+        try db.exec("CREATE TABLE domains(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE)", .{}, .{});
+        try db.exec("CREATE TABLE list_domains(list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,domain_id INTEGER NOT NULL REFERENCES domains(id),name TEXT NOT NULL,PRIMARY KEY(list_id,domain_id)) WITHOUT ROWID", .{}, .{});
+        try db.exec("INSERT INTO lists VALUES('source','block','compatible',100,?,1)", .{}, .{content_version});
+        try db.exec("INSERT INTO lists VALUES('empty','block','compatible',200,?,0)", .{}, .{content_version});
+        try db.exec("INSERT INTO domains VALUES(1,'retained.test')", .{}, .{});
+        try db.exec("INSERT INTO list_domains VALUES('source',1,'retained.test')", .{}, .{});
+        try db.exec("PRAGMA user_version=2", .{}, .{});
+    }
+    var store = try Store.init(allocator, io, path);
+    defer store.deinit();
+    try std.testing.expectEqual(@as(i64, 3), (try store.db.one(i64, "PRAGMA user_version", .{}, .{})).?);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "source", "empty" }, 0..) |id, i| {
+        const count: usize = if (i == 0) 1 else 0;
+        {
+            var transaction = try store.begin();
+            defer transaction.deinit();
+            var snapshot = (try transaction.load(allocator, id, "compatible")).?;
+            defer snapshot.names.deinit();
+            try std.testing.expectEqual(Source.MatchKind.exact, snapshot.names.match_kind);
+            try std.testing.expectEqual(count, snapshot.names.entries.count());
+            try std.testing.expectEqualStrings(content_version, &snapshot.version);
+            try std.testing.expectEqual(@as(i64, if (i == 0) 100 else 200), snapshot.last_success_at_ms);
+            if (count != 0) try std.testing.expect(snapshot.names.entries.contains("retained.test"));
+            try transaction.commit();
+        }
+        const page = (try store.browse(arena.allocator(), id, "compatible", null, null, "", 1)).?;
+        try std.testing.expectEqual(Source.MatchKind.exact, page.match_kind);
+        try std.testing.expectEqual(count, page.domain_count);
+        try std.testing.expectEqual(count, page.items.len);
+        try std.testing.expectEqualStrings(content_version, &page.version);
+        if (count != 0) try std.testing.expectEqualStrings("retained.test", page.items[0]);
+    }
+}
+
+test "suffix snapshots and empty imports survive restart with globally interned names" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const base = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/lists.db", .{base}, 0);
+    defer allocator.free(path);
+    var exact = try @import("../blocklist/parse.zig").parse(allocator, "shared.test\n", .domains);
+    defer exact.deinit();
+    var suffix = try @import("../blocklist/parse.zig").parse(allocator, "shared.test\n", .wildcard_domains);
+    defer suffix.deinit();
+    var empty: Names = .{ .allocator = allocator, .match_kind = .suffix };
+    defer empty.deinit();
+    {
+        var store = try Store.init(allocator, io, path);
+        defer store.deinit();
+        var transaction = try store.begin();
+        defer transaction.deinit();
+        try transaction.replace("exact", "block", "compatible", &exact, 100);
+        try transaction.replace("suffix", "block", "compatible", &exact, 100);
+        try transaction.replace("suffix", "block", "compatible", &suffix, 200);
+        try transaction.replace("empty", "block", "compatible", &empty, 300);
+        try transaction.commit();
+        try std.testing.expectEqual(@as(i64, 1), (try store.db.one(i64, "SELECT count(*) FROM domains", .{}, .{})).?);
+        try std.testing.expectEqual(@as(i64, 2), (try store.db.one(i64, "SELECT count(*) FROM list_domains", .{}, .{})).?);
+    }
+    var store = try Store.init(allocator, io, path);
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "exact", "suffix", "empty" }, 0..) |id, i| {
+        const match_kind: Source.MatchKind = if (i == 0) .exact else .suffix;
+        const count: usize = if (i == 2) 0 else 1;
+        {
+            var transaction = try store.begin();
+            defer transaction.deinit();
+            var snapshot = (try transaction.load(allocator, id, "compatible")).?;
+            defer snapshot.names.deinit();
+            try std.testing.expectEqual(match_kind, snapshot.names.match_kind);
+            try std.testing.expectEqual(count, snapshot.names.entries.count());
+            if (count != 0) try std.testing.expect(snapshot.names.entries.contains("shared.test"));
+            try transaction.commit();
+        }
+        const page = (try store.browse(arena.allocator(), id, "compatible", null, null, "", 1)).?;
+        try std.testing.expectEqual(match_kind, page.match_kind);
+        try std.testing.expectEqual(count, page.domain_count);
+        try std.testing.expectEqual(count, page.items.len);
+        if (count != 0) try std.testing.expectEqualStrings("shared.test", page.items[0]);
+    }
+    {
+        var transaction = try store.begin();
+        defer transaction.deinit();
+        try transaction.replace("suffix", "block", "compatible", &empty, 400);
+        var snapshot = (try transaction.load(allocator, "suffix", "compatible")).?;
+        defer snapshot.names.deinit();
+        try std.testing.expectEqual(Source.MatchKind.suffix, snapshot.names.match_kind);
+        try std.testing.expectEqual(@as(u32, 0), snapshot.names.entries.count());
+        try transaction.commit();
+    }
+    const page = (try store.browse(arena.allocator(), "suffix", "compatible", null, null, "", 1)).?;
+    try std.testing.expectEqual(Source.MatchKind.suffix, page.match_kind);
+    try std.testing.expectEqual(@as(usize, 0), page.domain_count);
+    try std.testing.expectEqual(@as(usize, 0), page.items.len);
+    try std.testing.expectEqual(@as(i64, 400), page.last_success_at_ms);
+    try std.testing.expectEqual(@as(i64, 1), (try store.db.one(i64, "SELECT count(*) FROM domains", .{}, .{})).?);
+}
+
+test "snapshot loading and browsing reject unknown stored match kinds" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const base = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/lists.db", .{base}, 0);
+    defer allocator.free(path);
+    var store = try Store.init(allocator, io, path);
+    defer store.deinit();
+    var empty: Names = .{ .allocator = allocator };
+    defer empty.deinit();
+    {
+        var transaction = try store.begin();
+        defer transaction.deinit();
+        try transaction.replace("source", "block", "compatible", &empty, 100);
+        try transaction.commit();
+    }
+    // Simulate externally corrupted metadata rather than bypassing validation in the reader.
+    try store.db.exec("PRAGMA ignore_check_constraints=ON", .{}, .{});
+    try store.db.exec("UPDATE lists SET match_kind='unknown' WHERE id='source'", .{}, .{});
+    try store.db.exec("PRAGMA ignore_check_constraints=OFF", .{}, .{});
+    {
+        var transaction = try store.begin();
+        defer transaction.deinit();
+        try std.testing.expectError(error.InvalidSnapshotMatchKind, transaction.load(allocator, "source", "compatible"));
+        try transaction.commit();
+    }
+    try std.testing.expectError(error.InvalidSnapshotMatchKind, store.browse(allocator, "source", "compatible", null, null, "", 1));
 }
