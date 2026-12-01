@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
-import { Alert, Badge, Button, Group, NumberInput, Select, Skeleton, Stack, Table, Tabs, Text, TextInput } from '@mantine/core';
+import { useEffect, useRef, useState } from 'react';
+import { Alert, Badge, Button, Group, NumberInput, Paper, Select, Skeleton, Stack, Table, Tabs, Text, TextInput, Title } from '@mantine/core';
 import { useForm } from '@mantine/form';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ApiError, useApi, type Schema } from '../api';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { ApiError, useApi, useWrite, type Schema } from '../api';
 import { ErrorNotice, PageHeading } from '../components';
 import { DomainLink, requestsForDomain } from '../DomainInspection';
 import { ResourceEditor, SourceImportStatus } from './Collections';
@@ -13,6 +13,7 @@ export function BlocklistDetailsPage() {
   const api = useApi();
   const client = useQueryClient();
   const navigate = useNavigate();
+  const { key: viewKey } = useLocation();
   const [params, setParams] = useSearchParams();
   const [selection, setSelection] = useState<{ action: 'edit' | 'refresh' | 'delete'; id: string } | null>(null);
   const sourcePath = `/blocklists/${encodeURIComponent(id)}`;
@@ -71,10 +72,155 @@ export function BlocklistDetailsPage() {
         <Tabs.Panel value="settings" pt="lg"><Stack>
           <Table><Table.Tbody>{[['Source ID', view.id], ['Enabled', view.enabled ? 'Yes' : 'No'], ['Location', view.source.value], ['Kind', view.source.kind], ['Format', view.format], ['Provenance', view.api_managed ? 'API-managed' : 'Operator-provided']].map(([label, value]) => <Table.Tr key={label}><Table.Th>{label}</Table.Th><Table.Td>{value}</Table.Td></Table.Tr>)}</Table.Tbody></Table>
           <Group><Button onClick={() => setSelection({ action: 'edit', id })}>Edit source</Button><Button variant="light" onClick={() => setSelection({ action: 'refresh', id })}>Refresh source</Button><Button variant="subtle" color="red" onClick={() => setSelection({ action: 'delete', id })}>Delete source</Button></Group>
+          {tab === 'settings' && source.data ? <TogglePreview
+            key={JSON.stringify([id, viewKey, view.enabled])}
+            path={sourcePath}
+            source={source.data}
+            reloadSource={async () => {
+              const next = await source.refetch({ throwOnError: true });
+              return next.data;
+            }}
+          /> : null}
           <Text size="sm" c="dimmed">All sources use the global refresh settings on the Blocklists page. Disabling removes active memberships, but scheduled and manual imports still update saved snapshots. Manual refresh remains available when global scheduling is off. Refresh uses active definitions, not unapplied configuration changes. DNS lookups use RAM only.</Text>
         </Stack></Tabs.Panel>
       </Tabs>
     </> : null}
     {selection ? <ResourceEditor kind="blocklists" selection={selection} onClose={() => setSelection(null)} onComplete={() => { if (selection.action === 'delete') navigate('/blocklists'); else { setSelection(null); change({ after: null }); } }} /> : null}
+  </Stack>;
+}
+
+type PreviewWindow = '24h' | '7d';
+type Preview = Schema<'BlocklistPreview'>;
+type SourceRevision = { data: Schema<'SourceView'>; etag: string };
+type PreviewResult = { data: Preview; etag: string; body: Schema<'Source'> };
+type PreviewState =
+  | { kind: 'idle' | 'loading' | 'applying' | 'stale' }
+  | { kind: 'ready'; result: PreviewResult }
+  | { kind: 'error'; error: unknown };
+
+function TogglePreview({ path, source, reloadSource }: {
+  path: string;
+  source: SourceRevision;
+  reloadSource(): Promise<SourceRevision | undefined>;
+}) {
+  const api = useApi();
+  const writer = useWrite();
+  const [window, setWindow] = useState<PreviewWindow>('24h');
+  const [state, setState] = useState<PreviewState>({ kind: 'idle' });
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+
+  const enabled = !source.data.enabled;
+  const action = enabled ? 'enable' : 'disable';
+  const result = state.kind === 'ready' ? state.result : null;
+  const stale = state.kind === 'stale' || (result !== null && result.etag !== source.etag);
+  const writing = writer.busy || writer.operation?.status === 'running' || writer.operation?.status === 'queued';
+  const applying = state.kind === 'applying';
+
+  async function runPreview() {
+    pending.current?.abort();
+    const request = new AbortController();
+    pending.current = request;
+    setState({ kind: 'loading' });
+    try {
+      const query = new URLSearchParams({ enabled: String(enabled), window });
+      const reply = await api.read<Preview>(`${path}/preview?${query}`, request.signal);
+      if (request.signal.aborted) return;
+      const baseline = reply.etag === source.etag ? source : await reloadSource();
+      if (request.signal.aborted) return;
+      const view = baseline?.data;
+      if (!reply.etag || reply.etag !== baseline?.etag || !view || view.id !== reply.data.source_id || view.enabled === enabled || reply.data.enabled !== enabled) {
+        setState({ kind: 'stale' });
+        return;
+      }
+      const body: Schema<'Source'> = { id: view.id, name: view.name, enabled, source: view.source, format: view.format, api_managed: view.api_managed };
+      setState({ kind: 'ready', result: { data: reply.data, etag: reply.etag, body } });
+    } catch (error) {
+      if (request.signal.aborted) return;
+      setState(error instanceof ApiError && error.code === 'PreviewStale' ? { kind: 'stale' } : { kind: 'error', error });
+      if (error instanceof ApiError && error.code === 'NoChange') {
+        void reloadSource().catch(() => { /* The source query displays the error. */ });
+      }
+    }
+  }
+
+  async function apply() {
+    if (!result || stale || writing || applying) return;
+    const request = pending.current;
+    if (!request || request.signal.aborted) return;
+    setState({ kind: 'applying' });
+    try {
+      await writer.submit(path, 'PUT', result.body, result.etag);
+      if (!request.signal.aborted) setState({ kind: 'idle' });
+    } catch (error) {
+      if (request.signal.aborted) return;
+      if (error instanceof ApiError && error.status === 412) {
+        setState({ kind: 'stale' });
+        void reloadSource().catch(() => { /* The source query displays the error. */ });
+      } else {
+        setState({ kind: 'error', error });
+      }
+    }
+  }
+
+  return <Paper withBorder p="md">
+    <Stack gap="sm">
+      <Title order={3}>Preview {action === 'enable' ? 'enabling' : 'disabling'} this source</Title>
+      <Text size="sm" c="dimmed">Replay recorded requests against current DNS policy with and without this source. A preview does not change settings or fetch source contents.</Text>
+      {enabled ? <Alert color="gray" title="Saved snapshot only">Enabling normally attempts a fresh import. If the contents have changed since the saved import, the actual impact can differ from this preview.</Alert> : null}
+      <Group align="end">
+        <Select label="Request history window" value={window} allowDeselect={false} disabled={applying} data={[{ value: '24h', label: 'Last 24 hours' }, { value: '7d', label: 'Last 7 days' }]} onChange={value => {
+          if (value !== '24h' && value !== '7d') return;
+          pending.current?.abort();
+          setWindow(value);
+          setState({ kind: 'idle' });
+        }} />
+        <Button variant="light" onClick={() => void runPreview()} loading={state.kind === 'loading'} disabled={applying}>{stale || result ? 'Refresh preview' : state.kind === 'error' ? 'Retry preview' : 'Run preview'}</Button>
+      </Group>
+      {stale ? <Alert color="orange" title="Preview out of date" role="alert">Policy or source state changed. Refresh the preview before applying.</Alert> : null}
+      {state.kind === 'error' ? <PreviewError error={state.error} enabled={enabled} /> : null}
+      {result && !stale ? <PreviewSummary preview={result.data} /> : null}
+      {applying || (result && !stale) ? <Group><Button color={enabled ? undefined : 'orange'} loading={applying} disabled={writing || applying} onClick={() => void apply()}>{enabled ? 'Enable source' : 'Disable source'}</Button></Group> : null}
+    </Stack>
+  </Paper>;
+}
+
+function PreviewError({ error, enabled }: { error: unknown; enabled: boolean }) {
+  if (error instanceof ApiError && error.code === 'SnapshotUnavailable') {
+    return <Alert color="orange" title="Snapshot unavailable" role="alert">{enabled ? 'A compatible saved import is required. Refresh the source, then retry the preview.' : 'There is no active snapshot to preview. Inspect the source health, then retry.'}</Alert>;
+  }
+  if (error instanceof ApiError && error.code === 'NoChange') {
+    return <Alert color="orange" title="Source already changed" role="alert">The source is already {enabled ? 'enabled' : 'disabled'}. Check its current settings before previewing another change.</Alert>;
+  }
+  return <ErrorNotice error={error} />;
+}
+
+function PreviewSummary({ preview }: { preview: Preview }) {
+  const counts = [
+    ['Evaluated queries', preview.evaluated_queries],
+    ['Newly blocked', preview.newly_blocked_queries],
+    ['Newly unblocked', preview.newly_unblocked_queries],
+    ['Affected clients', preview.affected_clients],
+    ['Affected domains', preview.affected_domains],
+  ] as const;
+  const formatTime = (ms: number) => new Date(ms).toLocaleString();
+  return <Stack gap="sm" aria-live="polite">
+    <Group gap="sm">
+      <Badge variant="light">{preview.snapshot.kind === 'saved' ? 'Saved snapshot' : 'Active snapshot'}</Badge>
+      <Text size="xs" c="dimmed">Version {preview.snapshot.version}</Text>
+    </Group>
+    <Text size="sm" c="dimmed">{formatTime(preview.from_ms)} to {formatTime(preview.to_ms)}</Text>
+    {preview.history_limited ? <Alert color="orange" title="Limited request history">Counts cover only the {preview.evaluated_queries.toLocaleString()} most recent eligible queries in this window.</Alert> : null}
+    <Group gap="md">{counts.map(([label, count]) => <Stack key={label} gap={0}><Text size="lg" fw={600}>{count.toLocaleString()}</Text><Text size="xs" c="dimmed">{label}</Text></Stack>)}</Group>
+    {preview.evaluated_queries === 0 ? <Text size="sm">No recorded queries were available to evaluate. The impact on future queries is unknown.</Text> : preview.affected_domains === 0 ? <Text size="sm">No evaluated queries would change blocking status.</Text> : <>
+      <Title order={4}>Most affected queried domains</Title>
+      {preview.affected_domains > preview.domains.length ? <Text size="sm" c="dimmed">Showing the top {preview.domains.length} of {preview.affected_domains.toLocaleString()} affected domains.</Text> : null}
+      <Table.ScrollContainer minWidth={500}>
+        <Table withTableBorder>
+          <Table.Thead><Table.Tr><Table.Th>Queried domain</Table.Th><Table.Th>Newly blocked</Table.Th><Table.Th>Newly unblocked</Table.Th><Table.Th>Affected clients</Table.Th></Table.Tr></Table.Thead>
+          <Table.Tbody>{preview.domains.map(row => <Table.Tr key={row.domain}><Table.Td>{row.domain}</Table.Td><Table.Td>{row.newly_blocked_queries.toLocaleString()}</Table.Td><Table.Td>{row.newly_unblocked_queries.toLocaleString()}</Table.Td><Table.Td>{row.affected_clients.toLocaleString()}</Table.Td></Table.Tr>)}</Table.Tbody>
+        </Table>
+      </Table.ScrollContainer>
+    </>}
   </Stack>;
 }

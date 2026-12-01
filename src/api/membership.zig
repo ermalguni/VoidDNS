@@ -66,9 +66,7 @@ fn read(state: *State, io: std.Io, a: std.mem.Allocator, request: bridge.Request
         return reply(a, 200, try collect(state, io, a, names.items));
     }
     if (!eq(request.method, "GET")) return error.MethodNotAllowed;
-    const id = try decode(a, browseId(request.path) orelse return error.SourceNotFound);
-    if (id.len == 0 or id.len > 128) return error.SourceNotFound;
-    for (id) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '.' and byte != '_' and byte != '-') return error.SourceNotFound;
+    const id = try sourceId(a, browseId(request.path) orelse return error.SourceNotFound);
     const exact_raw = try parameter(a, request.query, "domain");
     const prefix_raw = try parameter(a, request.query, "prefix");
     if (exact_raw != null and prefix_raw != null) return error.ConflictingFilters;
@@ -252,6 +250,13 @@ fn eq(a: []const u8, b: []const u8) bool {
 fn reply(a: std.mem.Allocator, status: u16, value: anytype) !bridge.Response {
     return .{ .status = status, .body = try std.json.Stringify.valueAlloc(a, value, .{}) };
 }
+
+pub fn sourceId(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const id = try decode(a, raw);
+    if (id.len == 0 or id.len > 128) return error.SourceNotFound;
+    for (id) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '.' and byte != '_' and byte != '-') return error.SourceNotFound;
+    return id;
+}
 fn decode(a: std.mem.Allocator, text: []const u8) ![]const u8 {
     const result = try a.alloc(u8, text.len);
     var i: usize = 0;
@@ -269,7 +274,7 @@ fn decode(a: std.mem.Allocator, text: []const u8) ![]const u8 {
     }
     return result[0..used];
 }
-fn parameter(a: std.mem.Allocator, query: []const u8, name: []const u8) !?[]const u8 {
+pub fn parameter(a: std.mem.Allocator, query: []const u8, name: []const u8) !?[]const u8 {
     var pairs = std.mem.splitScalar(u8, std.mem.trimStart(u8, query, "?"), '&');
     var found: ?[]const u8 = null;
     while (pairs.next()) |pair| {

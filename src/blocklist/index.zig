@@ -36,6 +36,28 @@ pub const Index = struct {
         }
     }
 
+    /// The selected snapshot currently contributes to the index. Its
+    /// contribution is one per matching key, not one per matching query.
+    pub fn containsWithout(
+        self: *const Index,
+        canonical: []const u8,
+        snapshot: Snapshot,
+        kind: Source.MatchKind,
+    ) bool {
+        if (self.entries.get(canonical)) |count| {
+            if (count > 1 or kind != .exact or !snapshotContains(snapshot, canonical)) return true;
+        }
+        if (self.suffix_entries.count() == 0) return false;
+        var suffix = canonical;
+        while (true) {
+            if (self.suffix_entries.get(suffix)) |count| {
+                if (count > 1 or kind != .suffix or !snapshotContains(snapshot, suffix)) return true;
+            }
+            const dot = std.mem.findScalar(u8, suffix, '.') orelse return false;
+            suffix = suffix[dot + 1 ..];
+        }
+    }
+
     /// All allocations precede mutation. Success consumes names' strings and
     /// empties its map; failure leaves both names and published index unchanged.
     /// names must use this index's allocator.
@@ -290,4 +312,31 @@ test "empty reservations and exact imports do not allocate a suffix map" {
     failing.fail_index = allocations;
     try index.reserve(0, 0);
     try std.testing.expectEqual(allocations, failing.alloc_index);
+}
+
+test "filter preview removes every matching key of only the selected source" {
+    const allocator = std.testing.allocator;
+    var index = Index.init(allocator);
+    defer index.deinit();
+    var selected = try parse.parse(allocator, "example.test\nsub.example.test", .domains);
+    defer selected.deinit();
+    selected.match_kind = .suffix;
+    const selected_snapshot = try index.acquire(&selected);
+    defer index.release(selected_snapshot, .suffix);
+    try std.testing.expect(index.contains("www.sub.example.test"));
+    try std.testing.expect(!index.containsWithout("www.sub.example.test", selected_snapshot, .suffix));
+
+    var other = try parse.parse(allocator, "sub.example.test", .domains);
+    defer other.deinit();
+    const other_snapshot = try index.acquire(&other);
+    defer index.release(other_snapshot, .exact);
+    try std.testing.expect(index.containsWithout("sub.example.test", selected_snapshot, .suffix));
+    try std.testing.expect(!index.containsWithout("www.sub.example.test", selected_snapshot, .suffix));
+
+    var shared = try parse.parse(allocator, "example.test", .domains);
+    defer shared.deinit();
+    shared.match_kind = .suffix;
+    const shared_snapshot = try index.acquire(&shared);
+    defer index.release(shared_snapshot, .suffix);
+    try std.testing.expect(index.containsWithout("www.sub.example.test", selected_snapshot, .suffix));
 }

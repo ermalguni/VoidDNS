@@ -92,6 +92,24 @@ rule change can make current memberships differ from those present at query
 time. Disabled sources never appear as active membership pills. Lookup failures
 are shown as unavailable, never as an empty match.
 
+### Previewing a blocklist toggle
+
+Open **Blocklists → source name → Settings** and run the preview for the last
+24 hours or 7 days. It evaluates recorded queries under current DNS policy,
+changing only this source. It shows queries that would become blocked or
+unblocked, distinct affected clients and queried domains, and the 50
+most affected queried domains. This is an estimate based on recorded traffic,
+not a forecast or a reconstruction of past policy. If the history is shorter
+than the selected window, the UI shows the effective time range and a warning.
+No recorded queries is different from evaluating queries and finding no change.
+
+Disabling previews the active snapshot. Enabling needs a compatible saved
+snapshot; if none is available, refresh the source and retry. Previewing
+does not download the source. Applying an enable uses the normal import
+workflow, so a fresh import can have a different impact than the saved snapshot.
+Use **Enable source** or **Disable source** to apply the previewed toggle. If
+the preview becomes stale, refresh and review it before applying again.
+
 ## Building
 
 Use Zig 0.17.1 and a matching ZLS version for editor diagnostics.
@@ -1056,6 +1074,7 @@ embedded [OpenAPI 3.1 contract](src/api/openapi.json) at `/openapi.json`.
 | `GET /blocklists`, `POST /blocklists` | List definitions with runtime health, or create a blocklist source definition |
 | `GET/PUT/DELETE /blocklists/{id}` | Read, replace, or delete a source |
 | `GET /blocklists/{id}/domains` | Read-only alphabetical browsing of an active or saved imported snapshot |
+| `GET /blocklists/{id}/preview?enabled=true\|false&window=24h\|7d` | Estimate the impact of a single source toggle using current policy and retained requests; defaults to `24h` |
 | `POST /blocklists/matches` | Read-only batch of current active memberships for up to 100 domain names; no `If-Match` |
 | `POST /blocklists/{id}/refresh` | Refresh one source from its active definition |
 | `POST /blocklists/refresh` | Atomically refresh all sources, including disabled sources, even when global scheduling is off |
@@ -1100,6 +1119,13 @@ It normalizes and deduplicates names and returns `{generation, sources, matches}
 each match contains `domain` and `source_ids`. Source metadata is returned once.
 Only published active/degraded memberships contribute. It does not fetch sources,
 write configuration, require `If-Match`, or advance the revision.
+
+`GET /blocklists/{id}/preview` is authenticated and read-only; it does not
+require `If-Match`. Its `Cache-Control: no-store` response includes the
+preview revision in `ETag`. To apply, send the complete source definition
+with only `enabled` changed to `PUT /blocklists/{id}` and pass that preview
+ETag in `If-Match`. On `412`, read a fresh preview rather than resubmitting
+with a newer revision alone.
 
 ### Revisions, operations, and persistence
 

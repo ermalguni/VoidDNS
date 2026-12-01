@@ -1865,6 +1865,34 @@
         }
       }
     },
+    "/blocklists/{id}/preview": {
+      "get": {
+        "summary": "Preview the effect of enabling or disabling one blocklist source",
+        "description": "Re-evaluates recorded queries under current DNS policy, toggling only this source. Uses the active snapshot to preview disabling and a compatible saved snapshot to preview enabling. This read does not require If-Match, fetch the source, or change configuration. To apply, send a complete source definition with the target enabled value to PUT /blocklists/{id}, using this response's ETag as If-Match. Re-preview after a 412. Enabling can import fresh contents and have a different impact.",
+        "operationId": "get_blocklist_preview",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "enabled", "in": "query", "required": true, "description": "Target source state, not the current state.", "schema": { "type": "boolean" } },
+          { "name": "window", "in": "query", "schema": { "type": "string", "enum": ["24h", "7d"], "default": "24h" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Observed impact under current policy, including when no queries are available to evaluate.",
+            "headers": {
+              "ETag": { "description": "Quoted global revision used by the preview.", "schema": { "type": "string" } },
+              "Cache-Control": { "schema": { "type": "string", "const": "no-store" } }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BlocklistPreview" } } }
+          },
+          "400": { "description": "Invalid query parameters.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "Missing, duplicate, or invalid API key.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "404": { "description": "SourceNotFound.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "405": { "description": "Method not allowed; use GET.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "409": { "description": "SnapshotUnavailable, PreviewStale, or NoChange (source already has the requested state).", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "503": { "description": "PreviewBusy, PreviewTimeout, TelemetryUnavailable, or a database error. Retry the preview.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      }
+    },
     "/blocklists/matches": {
       "post": {
         "summary": "Batch current active list memberships for visible domain names",
@@ -5092,6 +5120,48 @@
           "next_cursor": { "type": ["string", "null"] }
         },
         "required": ["source_id", "snapshot", "items", "next_cursor"],
+        "additionalProperties": false
+      },
+      "BlocklistPreview": {
+        "type": "object",
+        "properties": {
+          "source_id": { "type": "string" },
+          "enabled": { "type": "boolean", "description": "Target source state." },
+          "from_ms": { "type": "integer", "description": "Effective start of the evaluated window in Unix epoch milliseconds." },
+          "to_ms": { "type": "integer", "description": "End of the evaluated window in Unix epoch milliseconds." },
+          "snapshot": {
+            "type": "object",
+            "properties": {
+              "kind": { "type": "string", "enum": ["active", "saved"] },
+              "version": { "type": "string", "description": "Opaque snapshot version." }
+            },
+            "required": ["kind", "version"],
+            "additionalProperties": false
+          },
+          "evaluated_queries": { "type": "integer", "minimum": 0 },
+          "history_limited": { "type": "boolean", "description": "More than 20,000 eligible queries were recorded in the window; only the newest 20,000 were evaluated." },
+          "newly_blocked_queries": { "type": "integer", "minimum": 0 },
+          "newly_unblocked_queries": { "type": "integer", "minimum": 0 },
+          "affected_clients": { "type": "integer", "minimum": 0, "description": "Distinct clients with at least one changed query." },
+          "affected_domains": { "type": "integer", "minimum": 0, "description": "Total distinct queried domains with at least one changed query, before truncating the domain list." },
+          "domains": {
+            "type": "array",
+            "maxItems": 50,
+            "description": "Most affected queried domains by total changed queries descending, then domain ascending.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "domain": { "type": "string" },
+                "newly_blocked_queries": { "type": "integer", "minimum": 0 },
+                "newly_unblocked_queries": { "type": "integer", "minimum": 0 },
+                "affected_clients": { "type": "integer", "minimum": 0 }
+              },
+              "required": ["domain", "newly_blocked_queries", "newly_unblocked_queries", "affected_clients"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["source_id", "enabled", "from_ms", "to_ms", "snapshot", "evaluated_queries", "history_limited", "newly_blocked_queries", "newly_unblocked_queries", "affected_clients", "affected_domains", "domains"],
         "additionalProperties": false
       },
       "RecordInput": {

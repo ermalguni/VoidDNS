@@ -5,6 +5,7 @@ const retention_ms = @import("store.zig").retention_ms;
 const events = @import("event.zig");
 const bridge = @import("../api/bridge.zig");
 const domain = @import("../domains/domain.zig");
+const Deadline = @import("../storage_deadline.zig").Deadline;
 
 const Cursor = struct { from: i64, to: i64, high: i64, last: i64, time: i64, fingerprint: u64 };
 const Filter = struct {
@@ -68,7 +69,7 @@ fn read(store: *Store, a: std.mem.Allocator, request: bridge.Request) !bridge.Re
     // Only metrics readers serialize here. DNS never acquires this mutex.
     store.reader_mutex.lockUncancelable(store.io);
     defer store.reader_mutex.unlock(store.io);
-    var deadline: Deadline = .{ .io = store.io, .started = std.Io.Clock.awake.now(store.io) };
+    var deadline = Deadline.init(store.io);
     sqlite.c.sqlite3_progress_handler(store.reader.db, 10000, Deadline.check, &deadline);
     defer sqlite.c.sqlite3_progress_handler(store.reader.db, 0, null, null);
     try store.reader.exec("BEGIN", .{}, .{});
@@ -107,14 +108,42 @@ fn read(store: *Store, a: std.mem.Allocator, request: bridge.Request) !bridge.Re
     return reply(a, 200, .{ .from_ms = f.from, .to_ms = f.to, .observed_at_ms = events.now(store.io), .interval_ms = f.interval, .data = result, .next = next });
 }
 
-const Deadline = struct {
-    io: std.Io,
-    started: std.Io.Timestamp,
-    fn check(context: ?*anyopaque) callconv(.c) c_int {
-        const self: *Deadline = @ptrCast(@alignCast(context.?));
-        return @intFromBool(self.started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds() >= 2000);
-    }
+pub const preview_limit = 20_000;
+pub const PreviewEvent = struct {
+    domain: []const u8,
+    qtype: u16,
+    qclass: u16,
+    client_id: i64,
 };
+
+pub fn previewEvents(
+    store: *Store,
+    a: std.mem.Allocator,
+    from_ms: i64,
+    to_ms: i64,
+    deadline: *Deadline,
+) ![]PreviewEvent {
+    try deadline.lock(&store.reader_mutex);
+    defer store.reader_mutex.unlock(store.io);
+    sqlite.c.sqlite3_progress_handler(store.reader.db, 1000, Deadline.check, deadline);
+    defer sqlite.c.sqlite3_progress_handler(store.reader.db, 0, null, null);
+    // One SELECT pins the WAL read snapshot until the statement is finalized.
+    var statement = try store.reader.prepare(
+        \\SELECT domain,query_type,query_class,client_id FROM requests
+        \\WHERE received_at_ms>=? AND received_at_ms<?
+        \\AND resolution<>'rejected' AND domain IS NOT NULL
+        \\AND query_type IS NOT NULL AND query_class IS NOT NULL
+        \\ORDER BY received_at_ms DESC,id DESC LIMIT ?
+    );
+    defer statement.deinit();
+    var rows = try statement.iterator(PreviewEvent, .{ from_ms, to_ms, preview_limit + 1 });
+    var result: std.ArrayList(PreviewEvent) = .empty;
+    while (try rows.nextAlloc(a, .{})) |row| {
+        if (deadline.expired()) return error.PreviewTimeout;
+        try result.append(a, row);
+    }
+    return result.items;
+}
 
 fn filter(a: std.mem.Allocator, query: []const u8, now: i64) !Filter {
     var cursor: ?Cursor = null;

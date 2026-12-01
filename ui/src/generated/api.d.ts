@@ -214,6 +214,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/blocklists/{id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preview the effect of enabling or disabling one blocklist source
+         * @description Re-evaluates recorded queries under current DNS policy, toggling only this source. Uses the active snapshot to preview disabling and a compatible saved snapshot to preview enabling. This read does not require If-Match, fetch the source, or change configuration. To apply, send a complete source definition with the target enabled value to PUT /blocklists/{id}, using this response's ETag as If-Match. Re-preview after a 412. Enabling can import fresh contents and have a different impact.
+         */
+        get: operations["get_blocklist_preview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/blocklists/matches": {
         parameters: {
             query?: never;
@@ -696,6 +716,37 @@ export interface components {
             };
             items: string[];
             next_cursor: string | null;
+        };
+        BlocklistPreview: {
+            source_id: string;
+            /** @description Target source state. */
+            enabled: boolean;
+            /** @description Effective start of the evaluated window in Unix epoch milliseconds. */
+            from_ms: number;
+            /** @description End of the evaluated window in Unix epoch milliseconds. */
+            to_ms: number;
+            snapshot: {
+                /** @enum {string} */
+                kind: "active" | "saved";
+                /** @description Opaque snapshot version. */
+                version: string;
+            };
+            evaluated_queries: number;
+            /** @description More than 20,000 eligible queries were recorded in the window; only the newest 20,000 were evaluated. */
+            history_limited: boolean;
+            newly_blocked_queries: number;
+            newly_unblocked_queries: number;
+            /** @description Distinct clients with at least one changed query. */
+            affected_clients: number;
+            /** @description Total distinct queried domains with at least one changed query, before truncating the domain list. */
+            affected_domains: number;
+            /** @description Most affected queried domains by total changed queries descending, then domain ascending. */
+            domains: {
+                domain: string;
+                newly_blocked_queries: number;
+                newly_unblocked_queries: number;
+                affected_clients: number;
+            }[];
         };
         RecordInput: {
             name: string;
@@ -2562,6 +2613,89 @@ export interface operations {
                 };
             };
             /** @description Snapshot reader unavailable or busy. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    get_blocklist_preview: {
+        parameters: {
+            query: {
+                /** @description Target source state, not the current state. */
+                enabled: boolean;
+                window?: "24h" | "7d";
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Observed impact under current policy, including when no queries are available to evaluate. */
+            200: {
+                headers: {
+                    /** @description Quoted global revision used by the preview. */
+                    ETag?: string;
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlocklistPreview"];
+                };
+            };
+            /** @description Invalid query parameters. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Missing, duplicate, or invalid API key. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description SourceNotFound. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Method not allowed; use GET. */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description SnapshotUnavailable, PreviewStale, or NoChange (source already has the requested state). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description PreviewBusy, PreviewTimeout, TelemetryUnavailable, or a database error. Retry the preview. */
             503: {
                 headers: {
                     [name: string]: unknown;

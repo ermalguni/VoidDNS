@@ -12,6 +12,7 @@ const domain = @import("../domains/domain.zig");
 const security = @import("../blocklist/security.zig");
 const logging = @import("../logging.zig");
 const membership = @import("membership.zig");
+const filter_preview = @import("filter_preview.zig");
 const Document = document.Document;
 const Record = std.meta.Elem(@FieldType(Document, "records"));
 const Source = std.meta.Elem(@FieldType(@FieldType(Document, "blocks"), "lists"));
@@ -51,6 +52,7 @@ pub const Management = struct {
     pending_count: usize = 0,
     quit_requested: bool = false,
     telemetry: ?*@import("../telemetry/store.zig").Store = null,
+    preview_gate: std.Io.Mutex = .init,
 
     const Result = struct { saved: bool, active: bool, durability: enum { unchanged, durable, uncertain }, revision: u64, resource_id: ?[]const u8 = null };
     const Operation = struct { id: u64, status: enum { running, succeeded, failed }, result: ?Result = null, @"error": ?[]const u8 = null };
@@ -132,6 +134,18 @@ pub const Management = struct {
 
     fn dispatch(context: *anyopaque, allocator: std.mem.Allocator, request: bridge.Request) !bridge.Response {
         const self: *Management = @ptrCast(@alignCast(context));
+        if (filter_preview.route(request.path)) |raw_id| {
+            return filter_preview.handle(
+                self.state,
+                self.telemetry,
+                self.io,
+                &self.preview_gate,
+                .{ .context = context, .read = previewRevision },
+                allocator,
+                request,
+                raw_id,
+            );
+        }
         if (membership.owns(request)) return membership.handle(self.state, self.io, allocator, request);
         const metrics = @import("../telemetry/api.zig");
         if (metrics.owns(request.path) and eq(request.method, "GET")) {
@@ -141,6 +155,17 @@ pub const Management = struct {
         var call: bridge.Call = .{ .allocator = allocator, .request = request };
         self.mailbox.putApi(self.io, &call) catch |err| return failure(allocator, 503, @errorName(err), null);
         return call.awaitResult(self.io) catch |err| failure(allocator, 503, @errorName(err), null);
+    }
+
+    fn previewRevision(context: *anyopaque, request: bridge.Request) !u64 {
+        const self: *Management = @ptrCast(@alignCast(context));
+        var call: bridge.Call = .{
+            .allocator = self.allocator,
+            .request = request,
+            .revision_only = true,
+        };
+        try self.mailbox.putApi(self.io, &call);
+        return (try call.awaitResult(self.io)).revision.?;
     }
 
     pub fn close(self: *Management) void {
@@ -159,6 +184,10 @@ pub const Management = struct {
     }
 
     pub fn handleCall(self: *Management, call: *bridge.Call) void {
+        if (call.revision_only) {
+            call.finish(self.io, .{ .body = "", .revision = self.revision });
+            return;
+        }
         const response = self.handle(call.allocator, call.request) catch |err| failure(call.allocator, if (std.mem.startsWith(u8, @errorName(err), "SQLite")) @as(u16, 503) else switch (err) {
             error.OutOfMemory => 500,
             else => 400,

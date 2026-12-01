@@ -27,6 +27,7 @@ pub const Bridge = struct {
 pub const Call = struct {
     allocator: std.mem.Allocator,
     request: Request,
+    revision_only: bool = false,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     done: bool = false,

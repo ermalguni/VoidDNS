@@ -102,15 +102,7 @@ fn managedAnswerTracked(question: *const message.Question, buffer: []u8, state: 
     var canonical_buffer: [253]u8 = undefined;
     const canonical = domain.fromWire(&question.name, &canonical_buffer) orelse return null;
 
-    var local: ?*const Record = null;
-    if (question.qclass == .internet) {
-        for (state.records) |*record| {
-            if (record.recordType() == question.qtype and question.name.matches(record.name)) {
-                local = record;
-                break;
-            }
-        }
-    }
+    const local = policy.localRecord(state, canonical, question.qtype, question.qclass);
 
     const decision = policy.decide(state, canonical, local != null);
     if (outcome) |value| switch (decision) {

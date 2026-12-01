@@ -90,6 +90,9 @@ def run():
             _, headers, _ = api("/status")
             etag = next(v for k, v in headers.items() if k.lower() == "etag")
             status, _, operation = api(path, method, body, etag)
+            await_operation(status, operation)
+
+        def await_operation(status, operation):
             assert status == 202, operation
             for _ in range(200):
                 _, _, result = api("/operations/" + str(operation["operation"]["id"]))
@@ -99,9 +102,9 @@ def run():
                 time.sleep(0.025)
             raise AssertionError("operation timeout")
 
-        def answer(name, tcp=False):
+        def answer(name, tcp=False, qtype=1):
             wire = b"".join(bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\0"
-            packet = struct.pack("!6H", 321, 0x100, 1, 0, 0, 0) + wire + struct.pack("!HH", 1, 1)
+            packet = struct.pack("!6H", 321, 0x100, 1, 0, 0, 0) + wire + struct.pack("!HH", qtype, 1)
             if tcp:
                 with socket.create_connection(("127.0.0.1", dns_port), timeout=2) as sock:
                     sock.sendall(struct.pack("!H", len(packet)) + packet)
@@ -212,7 +215,12 @@ def run():
                 db.execute("UPDATE lists SET version=lower(hex(randomblob(16))),domain_count=1 WHERE id='first'")
             saved_page = browse(query="snapshot=saved")
             assert saved_page["items"] == ["saved-only.test"] and not saved_page["snapshot"]["active"]
-            assert browse(query="snapshot=active")["items"] == ["common.test", "first.test", "new.test"]
+            active_page = browse(query="snapshot=active")
+            assert active_page["items"] == ["common.test", "first.test", "new.test"]
+            status, _, active_preview = api("/blocklists/first/preview?enabled=false")
+            assert status == 200 and active_preview["snapshot"] == {
+                "kind": "active", "version": active_page["snapshot"]["version"],
+            }, active_preview
             assert matches("saved-only.test")["matches"][0]["source_ids"] == []
             assert blocked("first.test")
             mutate("/blocklists/first/refresh")
@@ -437,7 +445,169 @@ def run():
             assert source("suffix")["status"]["state"] == "unavailable"
             assert api("/blocklists/suffix/domains?snapshot=saved")[0] == 404
             stop()
-            print("List integration passed: persistence, restart fallback, health, overlap, empty replacement, deletion, definition isolation, and private database.")
+
+            # Isolate preview from earlier DNS traffic and seed historical rows
+            # at fixed relative times, including tied timestamps at the scan cap.
+            database = base / "preview-history.sqlite3"
+            lists = base / "preview-lists.sqlite3"
+            first.write_text("parent.test\n")
+            suffix.write_text("parent.test\nnested.parent.test\n")
+            empty = base / "empty.txt"
+            empty.write_text("")
+            suffix_definition["format"] = "wildcard_domains"
+            saved["records"] = [{"name": "local.parent.test", "type": "A", "addresses": ["192.0.2.123"]}]
+            saved["allows"] = {"domains": ["allowed.parent.test", "both.parent.test"]}
+            saved["blocks"] = {
+                "refresh": {"enabled": False},
+                "domains": ["both.parent.test"],
+                "lists": [
+                    {"id": "exact", "source": {"kind": "file", "value": "first.txt"}, "format": "domains"},
+                    suffix_definition,
+                    {"id": "empty", "source": {"kind": "file", "value": "empty.txt"}, "format": "domains"},
+                    {"id": "no-saved", "enabled": False, "source": {"kind": "file", "value": "missing.txt"}, "format": "domains"},
+                    {"id": "no-active", "source": {"kind": "file", "value": "missing.txt"}, "format": "domains"},
+                ],
+            }
+            config.write_text(json.dumps(saved))
+            start()
+
+            def preview(id="suffix", enabled=False, window=None):
+                path = f"/blocklists/{id}/preview?enabled={str(enabled).lower()}"
+                if window:
+                    path += "&window=" + window
+                status, headers, result = api(path)
+                assert status == 200, (status, result)
+                headers = {k.lower(): v for k, v in headers.items()}
+                assert headers["etag"] and headers["cache-control"] == "no-store"
+                assert result["source_id"] == id and result["enabled"] is enabled
+                assert result["to_ms"] - result["from_ms"] == (7 if window == "7d" else 1) * 86_400_000
+                return headers["etag"], result
+
+            assert api("/blocklists/suffix/preview?enabled=false", authenticated=False)[0] == 401
+            for id, enabled in (("no-saved", "true"), ("no-active", "false")):
+                status, _, error = api(f"/blocklists/{id}/preview?enabled={enabled}")
+                assert status == 409 and error["error"]["message"] == "SnapshotUnavailable", error
+            _, no_history = preview()
+            assert no_history["evaluated_queries"] == 0 and not no_history["history_limited"], no_history
+            assert no_history["affected_domains"] == 0 and no_history["domains"] == [], no_history
+
+            now = int(time.time() * 1000)
+            recent = now - 60_000
+
+            def history(db, rows):
+                # The resolution is deliberately not the current policy decision.
+                db.executemany(
+                    "INSERT INTO requests(client_id,received_at_ms,domain,query_type,query_class,"
+                    "transport,resolution,duration_us) VALUES(?,?,?,?,1,'udp',?,0)",
+                    rows,
+                )
+
+            with sqlite3.connect(database) as db:
+                db.executemany(
+                    "INSERT INTO clients(id,ip_address,first_seen_at_ms,last_seen_at_ms) VALUES(?,?,?,?)",
+                    [(1, "192.0.2.11", recent, recent), (2, "192.0.2.12", recent, recent)],
+                )
+                history(db, [
+                    (1, recent, name, 1, "forwarded") for name in (
+                        "parent.test", "deep.nested.parent.test", "deep.nested.parent.test",
+                        "child.parent.test", "allowed.parent.test", "both.parent.test",
+                        "local.parent.test", "unrelated.test",
+                    )
+                ])
+                history(db, [
+                    (2, recent, "deep.nested.parent.test", 1, "cached"),
+                    (1, recent, "local.parent.test", 28, "local"),
+                    (1, now - 2 * 86_400_000, "old.parent.test", 1, "blocked"),
+                    (1, recent, "rejected.parent.test", 1, "rejected"),
+                    (1, recent, None, 1, "forwarded"),
+                    (1, recent, "missing-type.parent.test", None, "forwarded"),
+                ])
+
+            _, zero = preview("empty")
+            assert zero["snapshot"]["kind"] == "active" and zero["snapshot"]["version"]
+            assert zero["evaluated_queries"] == 10 and zero["newly_unblocked_queries"] == 0, zero
+            assert zero["affected_clients"] == zero["affected_domains"] == 0 and zero["domains"] == [], zero
+            stale_tag, disable = preview()
+            assert disable["snapshot"]["kind"] == "active" and disable["snapshot"]["version"]
+            assert disable["evaluated_queries"] == 10 and not disable["history_limited"], disable
+            assert (disable["newly_blocked_queries"], disable["newly_unblocked_queries"]) == (0, 5), disable
+            assert (disable["affected_clients"], disable["affected_domains"]) == (2, 3), disable
+            expected_domains = [
+                {"domain": name, "newly_blocked_queries": 0, "newly_unblocked_queries": count, "affected_clients": clients}
+                for name, count, clients in (
+                    ("deep.nested.parent.test", 3, 2), ("child.parent.test", 1, 1), ("local.parent.test", 1, 1),
+                )
+            ]
+            assert disable["domains"] == expected_domains, disable
+            _, week = preview(window="7d")
+            assert week["evaluated_queries"] == 11 and week["newly_unblocked_queries"] == 6, week
+            assert [r["domain"] for r in week["domains"]] == [r["domain"] for r in expected_domains] + ["old.parent.test"], week
+
+            suffix.write_text("parent.test\nnested.parent.test\nrefresh-only.test\n")
+            mutate("/blocklists/suffix/refresh")
+            disabled_suffix = dict(suffix_definition, enabled=False)
+            assert api("/blocklists/suffix", "PUT", disabled_suffix, stale_tag)[0] == 412
+            fresh_tag, refreshed = preview()
+            assert fresh_tag != stale_tag and refreshed["snapshot"] != disable["snapshot"], refreshed
+            status, _, operation = api("/blocklists/suffix", "PUT", disabled_suffix, fresh_tag)
+            await_operation(status, operation)
+            saved_after_disable = browse("suffix", "snapshot=saved")["snapshot"]
+            suffix.unlink()
+            _, enable = preview(enabled=True)
+            assert enable["snapshot"] == {
+                "kind": "saved", "version": saved_after_disable["version"],
+            }, enable
+            assert enable["evaluated_queries"] == 10 and not enable["history_limited"], enable
+            assert (enable["newly_blocked_queries"], enable["newly_unblocked_queries"]) == (5, 0), enable
+            assert (enable["affected_clients"], enable["affected_domains"]) == (2, 3), enable
+            assert enable["domains"] == [
+                dict(row, newly_blocked_queries=row["newly_unblocked_queries"], newly_unblocked_queries=0)
+                for row in expected_domains
+            ], enable
+
+            empty_definition = {"id": "empty", "enabled": False, "source": {"kind": "file", "value": "empty.txt"}, "format": "domains"}
+            mutate("/blocklists/empty", "PUT", empty_definition)
+            _, empty_enable = preview("empty", enabled=True)
+            assert empty_enable["snapshot"]["kind"] == "saved" and empty_enable["snapshot"]["version"]
+            assert empty_enable["evaluated_queries"] == 10 and empty_enable["newly_blocked_queries"] == 0, empty_enable
+            assert empty_enable["affected_domains"] == 0 and empty_enable["domains"] == [], empty_enable
+
+            # Both excluded hits would change the count if either sort key were
+            # ignored. Insert the older timestamp last to separate time from ID.
+            newest = recent + 1
+            with sqlite3.connect(database) as db:
+                history(db, [(1, newest, "tied-out.parent.test", 1, "forwarded")])
+                history(db, ((1, newest, f"d{i:02}.parent.test", 1, "forwarded") for i in reversed(range(52))))
+                history(db, [(2, newest, "d51.parent.test", 1, "forwarded")])
+                history(db, ((1, newest, "unrelated.test", 1, "forwarded") for _ in range(20_000 - 53)))
+                history(db, [(1, recent, "older-out.parent.test", 1, "forwarded")])
+            capped_tag, capped = preview(enabled=True)
+            assert capped["evaluated_queries"] == 20_000 and capped["history_limited"], capped
+            assert capped["newly_blocked_queries"] == 53 and capped["affected_domains"] == 52, capped
+            assert capped["affected_clients"] == 2, capped
+            assert [row["domain"] for row in capped["domains"]] == ["d51.parent.test"] + [
+                f"d{i:02}.parent.test" for i in range(49)
+            ], capped
+
+            # Read-only previews must leave both the file and live answers alone.
+            config_before = config.read_bytes()
+            assert not blocked("child.parent.test") and blocked("parent.test")
+            unchanged_tag, _ = preview(enabled=True)
+            assert unchanged_tag == capped_tag and config.read_bytes() == config_before
+            assert not blocked("child.parent.test") and blocked("parent.test")
+            status, _, operation = api("/blocklists/suffix", "PUT", suffix_definition, unchanged_tag)
+            await_operation(status, operation)
+            assert blocked("child.parent.test")
+            config_before = config.read_bytes()
+            preview()
+            assert config.read_bytes() == config_before
+            assert blocked("child.parent.test") and blocked("parent.test")
+            assert answer("local.parent.test")[-4:] == b"\xc0\x00\x02\x7b"
+            local_aaaa = answer("local.parent.test", qtype=28)
+            assert struct.unpack_from("!H", local_aaaa, 6)[0] == 1 and local_aaaa[-16:] == bytes(16)
+            assert blocked("both.parent.test") and not blocked("allowed.parent.test")
+            stop()
+            print("List integration passed: persistence, DNS policy, snapshot browsing, refresh, and read-only previews.")
         finally:
             if proc and proc.poll() is None:
                 proc.kill()

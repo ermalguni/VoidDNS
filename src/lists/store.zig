@@ -2,6 +2,7 @@ const std = @import("std");
 const sqlite = @import("sqlite");
 const Names = @import("../blocklist/parse.zig").Names;
 const Source = @import("../blocklist/source.zig").Source;
+const Deadline = @import("../storage_deadline.zig").Deadline;
 
 /// Imported snapshots have their own database and schema version. JSON remains
 /// authoritative for definitions; these rows describe successful imports only.
@@ -190,7 +191,7 @@ pub const Store = struct {
         if (limit == 0 or limit > 101) return error.InvalidLimit;
         self.reader_mutex.lockUncancelable(self.io);
         defer self.reader_mutex.unlock(self.io);
-        var deadline: Deadline = .{ .io = self.io, .started = std.Io.Clock.awake.now(self.io) };
+        var deadline = Deadline.init(self.io);
         sqlite.c.sqlite3_progress_handler(self.reader.db, 1000, Deadline.check, &deadline);
         defer sqlite.c.sqlite3_progress_handler(self.reader.db, 0, null, null);
         try self.reader.exec("BEGIN", .{}, .{});
@@ -224,14 +225,53 @@ pub const Store = struct {
         return result;
     }
 
-    const Deadline = struct {
-        io: std.Io,
-        started: std.Io.Timestamp,
-        fn check(context: ?*anyopaque) callconv(.c) c_int {
-            const self: *Deadline = @ptrCast(@alignCast(context.?));
-            return @intFromBool(self.started.durationTo(std.Io.Clock.awake.now(self.io)).toMilliseconds() >= 2000);
+    /// Pin metadata and selected membership probes to one saved WAL snapshot.
+    /// The caller retains only one bit per queried name, never a second full list.
+    pub fn matchSaved(
+        self: *Store,
+        allocator: std.mem.Allocator,
+        id: []const u8,
+        fingerprint: []const u8,
+        kind: Source.MatchKind,
+        names: []const []const u8,
+        matches: []bool,
+        deadline: *Deadline,
+    ) !?[32]u8 {
+        std.debug.assert(names.len == matches.len);
+        try deadline.lock(&self.reader_mutex);
+        defer self.reader_mutex.unlock(self.io);
+        sqlite.c.sqlite3_progress_handler(self.reader.db, 1000, Deadline.check, deadline);
+        defer sqlite.c.sqlite3_progress_handler(self.reader.db, 0, null, null);
+        try self.reader.exec("BEGIN", .{}, .{});
+        defer rollback(&self.reader);
+        const version = try self.reader.oneAlloc(
+            []const u8,
+            allocator,
+            "SELECT version FROM lists WHERE id=? AND fingerprint=? AND kind='block' AND match_kind=?",
+            .{},
+            .{ id, fingerprint, @tagName(kind) },
+        ) orelse return null;
+        defer allocator.free(version);
+        if (version.len != 32) return error.InvalidSnapshotVersion;
+
+        var statement = try self.reader.prepare(
+            \\WITH RECURSIVE suffix(name) AS (
+            \\  VALUES(?1)
+            \\  UNION ALL
+            \\  SELECT substr(name,instr(name,'.')+1) FROM suffix WHERE ?2 AND instr(name,'.')>0
+            \\)
+            \\SELECT EXISTS(SELECT 1 FROM suffix CROSS JOIN list_domains
+            \\WHERE list_id=?3 AND list_domains.name=suffix.name)
+        );
+        defer statement.deinit();
+        for (names, matches) |name, *matched| {
+            if (deadline.expired()) return error.PreviewTimeout;
+            var rows = try statement.iterator(i64, .{ name, @intFromBool(kind == .suffix), id });
+            matched.* = (try rows.next(.{})).? != 0;
+            statement.reset();
         }
-    };
+        return version[0..32].*;
+    }
 
     fn rollback(db: *sqlite.Db) void {
         db.exec("ROLLBACK", .{}, .{}) catch |err| {

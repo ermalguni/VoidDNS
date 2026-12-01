@@ -26,10 +26,20 @@ export async function requestApi<T>(path: string, apiKey = '', method = 'GET', b
   if (response.status === 503) {
     const telemetry = /^\/(metrics\/|clients(?:\/|\?|$)|requests(?:\?|$))/.test(path);
     const memberships = /^\/blocklists\/(?:matches(?:\?|$)|[^/?]+\/domains(?:\?|$))/.test(path);
-    if (telemetry || memberships) {
+    const preview = /^\/blocklists\/[^/?]+\/preview(?:\?|$)/.test(path);
+    if (telemetry || memberships || preview) {
       try {
         const failure = JSON.parse(raw);
-        if (typeof failure?.error?.code === 'string') throw new ApiError(503, failure.error.code, telemetry ? 'Request history is temporarily unavailable. DNS continues serving; retry this view shortly.' : 'Imported list membership is temporarily unavailable. DNS continues serving; retry this view shortly.');
+        if (typeof failure?.error?.code === 'string') {
+          const code = failure.error.code;
+          const message = preview
+            ? code === 'PreviewBusy' ? 'Another preview is running. Retry shortly.'
+              : code === 'PreviewTimeout' ? 'The preview timed out. Retry or choose a shorter history window.'
+                : 'The history or snapshot needed for the preview is temporarily unavailable. Retry shortly.'
+            : telemetry ? 'Request history is temporarily unavailable. DNS continues serving; retry this view shortly.'
+              : 'Imported list membership is temporarily unavailable. DNS continues serving; retry this view shortly.';
+          throw new ApiError(503, code, message);
+        }
       } catch (cause) { if (cause instanceof ApiError) throw cause; }
     }
   }
