@@ -4,7 +4,6 @@ const decode = @import("../dns/decode.zig");
 const message = @import("../dns/message.zig");
 const Name = @import("../dns/name.zig");
 const Client = std.http.Client;
-const HostName = std.Io.net.HostName;
 
 const dns_media_type = "application/dns-message";
 
@@ -26,9 +25,7 @@ pub fn exchange(client: *Client, endpoint: Endpoint, query: []const u8, buffer: 
         },
         .doh => |doh| {
             const uri = try std.Uri.parse(doh.url);
-            var host_buffer: [HostName.max_len]u8 = undefined;
-            const host = try HostName.fromUri(uri, &host_buffer);
-            const connection = try connect(client, doh.bootstrap_address, host.bytes);
+            const connection = try connect(client, doh.bootstrap_address, doh.tls_name);
             var request = client.request(.POST, uri, .{
                 .connection = connection,
                 .redirect_behavior = .unhandled,

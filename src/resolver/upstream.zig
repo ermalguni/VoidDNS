@@ -4,6 +4,7 @@ const net = Io.net;
 const message = @import("../dns/message.zig");
 const decode = @import("../dns/decode.zig");
 const Endpoint = @import("../config/config.zig").UpstreamEndpoint;
+const Upstream = @import("../telemetry/event.zig").Upstream;
 const encrypted = @import("encrypted.zig");
 const log = std.log.scoped(.upstream);
 
@@ -45,9 +46,10 @@ pub const Pool = struct {
         self.* = undefined;
     }
 
-    pub fn forward(self: *Pool, io: Io, query: []const u8, buffer: []u8) ![]const u8 {
+    pub fn forward(self: *Pool, io: Io, query: []const u8, buffer: []u8, selected: ?*?Upstream) ![]const u8 {
         const index = self.next_index;
         const endpoint = self.endpoints[index];
+        if (selected) |destination| recordSelection(destination, endpoint, @intCast(index + 1));
         // Advance even on failure. Only plain UDP can fall back to plain TCP.
         self.next_index += 1;
         if (self.next_index == self.endpoints.len) self.next_index = 0;
@@ -67,6 +69,23 @@ pub const Pool = struct {
         };
     }
 };
+
+fn recordSelection(destination: *?Upstream, endpoint: Endpoint, position: u32) void {
+    const address, const name = switch (endpoint) {
+        .plain => |address| .{ address, @as([]const u8, "") },
+        .dot => |dot| .{ dot.address, dot.tls_name },
+        .doh => |doh| .{ doh.bootstrap_address, doh.tls_name },
+    };
+    const tls_name = if (std.mem.endsWith(u8, name, ".")) name[0 .. name.len - 1] else name;
+    destination.* = .{
+        .address = address.ip4.bytes,
+        .port = address.getPort(),
+        .transport = std.meta.activeTag(endpoint),
+        .position = position,
+        .tls_name_len = @intCast(tls_name.len),
+    };
+    @memcpy(destination.*.?.tls_name[0..tls_name.len], tls_name);
+}
 
 fn exchange(
     io: Io,
@@ -313,7 +332,11 @@ test "UDP TC retries the selected server over TCP with aliased query and maximal
     defer pool.deinit();
     var buffer: [message.packet_capacity]u8 = undefined;
     @memcpy(buffer[0..test_query.len], test_query);
-    const received = try pool.forward(io, buffer[0..test_query.len], &buffer);
+    var selected: ?Upstream = null;
+    const received = try pool.forward(io, buffer[0..test_query.len], &buffer, &selected);
+    try std.testing.expectEqual(.plain, selected.?.transport);
+    try std.testing.expectEqual(@as(u32, 1), selected.?.position);
+    try std.testing.expectEqual(server.socket.address.getPort(), selected.?.port);
     try std.testing.expectEqualSlices(u8, &response, received);
     try std.testing.expectEqual(@as(usize, 1), pool.next_index);
     try task.await(io);
@@ -411,7 +434,7 @@ test "maximal DNS queries use TCP without an impossible IPv4 UDP datagram" {
     const endpoints = [_]Endpoint{.{ .plain = server.socket.address }};
     var pool = try Pool.init(std.testing.allocator, &endpoints, 3000);
     defer pool.deinit();
-    const response = try pool.forward(io, &packet, &packet);
+    const response = try pool.forward(io, &packet, &packet, null);
     try std.testing.expectEqualSlices(u8, "\x12\x34\x81\x80\x00\x00\x00\x00\x00\x00\x00\x00", response);
     try task.await(io);
 }

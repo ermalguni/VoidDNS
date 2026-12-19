@@ -76,7 +76,7 @@ fn handle(worker: *Worker, io: std.Io, stream: std.Io.net.Stream, settings: Conf
         const response = resolved: {
             try worker.mutex.lock(io);
             defer worker.mutex.unlock(io);
-            break :resolved resolver.resolveTracked(io, buffer[0..size], buffer, &worker.cache, &worker.upstreams, worker.state, .tcp, &event.resolution) catch |err| {
+            break :resolved resolver.resolveTracked(io, buffer[0..size], buffer, &worker.cache, &worker.upstreams, worker.state, .tcp, if (worker.telemetry != null) &event else null) catch |err| {
                 failure = err;
                 return err;
             };

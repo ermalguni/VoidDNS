@@ -4,6 +4,16 @@ const domain = @import("../domains/domain.zig");
 
 pub const Resolution = enum { blocked, cached, forwarded, local, rejected };
 
+/// Destination chosen for one forwarding attempt, even if it did not reply.
+pub const Upstream = struct {
+    address: [4]u8,
+    port: u16,
+    transport: std.meta.Tag(@import("../config/config.zig").UpstreamEndpoint),
+    position: u32,
+    tls_name: [std.Io.net.HostName.max_len - 1]u8 = undefined,
+    tls_name_len: u8 = 0,
+};
+
 /// Entirely owned, fixed-size queue payload. No packet/state pointers escape.
 pub const Event = struct {
     ip: [4]u8,
@@ -15,6 +25,7 @@ pub const Event = struct {
     query_class: ?u16 = null,
     transport: enum { udp, tcp },
     resolution: Resolution = .rejected,
+    upstream: ?Upstream = null,
     rcode: ?u16 = null,
     duration_us: i64 = 0,
     failure: ?[]const u8 = null, // Static @errorName only.

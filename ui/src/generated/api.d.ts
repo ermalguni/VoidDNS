@@ -875,6 +875,8 @@ export interface components {
                 generation: number;
                 listen: string;
             };
+            /** @description Distinct transports in the active upstream configuration. This does not report upstream health. */
+            upstream_transports: ("plain" | "dot" | "doh")[];
             revision: number;
             /** @description Last known agreement from this process; null while an operation is running. External file edits are not watched. */
             saved_matches_active: boolean | null;
@@ -1041,6 +1043,24 @@ export interface components {
             last_seen_at_ms: number;
         };
         RequestHistoryEntry: {
+            /** @description Endpoint selected for the forward attempt, even if the attempt failed. Null for requests that were not forwarded and older rows without recorded attribution. DoH URL paths and query strings are not recorded. */
+            upstream: {
+                /**
+                 * @description Configured upstream transport. Plain includes same-endpoint UDP-to-TCP fallback.
+                 * @enum {string}
+                 */
+                transport: "plain" | "dot" | "doh";
+                /** Format: ipv4 */
+                address: string;
+                port: number;
+                /**
+                 * Format: hostname
+                 * @description TLS server name for DoT or DoH; null for plain DNS.
+                 */
+                tls_name: string | null;
+                /** @description One-based endpoint position in the upstream configuration at the time of the request. */
+                position: number;
+            } | null;
             /** Format: int64 */
             id: number;
             /** Format: int64 */

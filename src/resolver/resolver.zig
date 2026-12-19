@@ -11,7 +11,8 @@ const domain = @import("../domains/domain.zig");
 const policy = @import("../policy/policy.zig");
 const message = @import("../dns/message.zig");
 const log = std.log.scoped(.resolver);
-const Resolution = @import("../telemetry/event.zig").Resolution;
+const telemetry = @import("../telemetry/event.zig");
+const Resolution = telemetry.Resolution;
 const Endpoint = @import("../config/config.zig").UpstreamEndpoint;
 
 pub const Transport = enum { udp, tcp };
@@ -28,7 +29,8 @@ pub fn resolve(
     return resolveTracked(io, query, buffer, cache, upstreams, state, transport, null);
 }
 
-pub fn resolveTracked(io: std.Io, query: []const u8, buffer: []u8, cache: *Cache, upstreams: *UpstreamPool, state: *State, transport: Transport, outcome: ?*Resolution) ![]const u8 {
+pub fn resolveTracked(io: std.Io, query: []const u8, buffer: []u8, cache: *Cache, upstreams: *UpstreamPool, state: *State, transport: Transport, event: ?*telemetry.Event) ![]const u8 {
+    const outcome = if (event) |tracked| &tracked.resolution else null;
     const normalized = try edns.stripCookies(query, buffer);
     const request = normalized.packet;
     if (normalized.cookies_removed != 0) {
@@ -59,7 +61,7 @@ pub fn resolveTracked(io: std.Io, query: []const u8, buffer: []u8, cache: *Cache
     } else null;
 
     if (outcome) |value| value.* = .forwarded;
-    const received = try upstreams.forward(io, request, buffer);
+    const received = try upstreams.forward(io, request, buffer, if (event) |tracked| &tracked.upstream else null);
     const sanitized = try edns.stripCookies(received, buffer);
     const response = sanitized.packet;
     if (sanitized.cookies_removed != 0) {

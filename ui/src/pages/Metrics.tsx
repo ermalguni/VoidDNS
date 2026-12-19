@@ -18,6 +18,7 @@ const number = new Intl.NumberFormat();
 const percent = (value: number) => `${value.toFixed(1)}%`;
 const date = (value: number) => new Date(value).toLocaleString();
 const colors: Record<string, string> = { blocked: 'orange', cached: 'teal', forwarded: 'blue', local: 'grape', rejected: 'gray' };
+const upstreamTransportLabels = { plain: 'Plain DNS', dot: 'DoT', doh: 'DoH' };
 const emptyCounts = { total: 0, blocked: 0, cached: 0, forwarded: 0, local: 0, rejected: 0, errors: 0 };
 
 function useVisible() {
@@ -242,6 +243,18 @@ export function ClientsPage() {
   </Stack>;
 }
 
+function RequestUpstream({ upstream, resolution }: Pick<Request, 'upstream' | 'resolution'>) {
+  if (upstream === null) {
+    return <Text size="sm" c="dimmed">{resolution === 'forwarded' ? 'Not recorded' : 'Not applicable'}</Text>;
+  }
+  return <>
+    <div>{upstreamTransportLabels[upstream.transport]} · {upstream.address}:{upstream.port}</div>
+    <Text size="xs" c="dimmed" maw="16rem" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+      Position {upstream.position}{upstream.tls_name ? ` · TLS name: ${upstream.tls_name}` : null}
+    </Text>
+  </>;
+}
+
 export function RequestsPage() {
   const w = useWindow(false);
   const query = new URLSearchParams(w.query);
@@ -257,14 +270,15 @@ export function RequestsPage() {
       <form onSubmit={event => { event.preventDefault(); w.set('domain', domain || null); }}><Group align="end"><TextInput label="Exact domain" value={domain} onChange={event => setDomain(event.currentTarget.value)} /><Button type="submit" variant="default">Filter</Button></Group></form>
       <TextInput label="Client ID" value={w.params.get('client_id') ?? ''} onChange={event => w.set('client_id', event.currentTarget.value || null)} w={110} />
       <Select label="Query type" clearable value={w.params.get('query_type')} data={[{ value: '1', label: 'A' }, { value: '28', label: 'AAAA' }, { value: '5', label: 'CNAME' }, { value: '15', label: 'MX' }, { value: '16', label: 'TXT' }, { value: '65', label: 'HTTPS' }]} onChange={value => w.set('query_type', value)} />
-      <Select label="Transport" clearable value={w.params.get('transport')} data={['udp', 'tcp']} onChange={value => w.set('transport', value)} />
+      <Select label="Client transport" clearable value={w.params.get('transport')} data={['udp', 'tcp']} onChange={value => w.set('transport', value)} />
       <Checkbox label="Errors only" checked={w.params.get('errors') === 'true'} onChange={event => w.set('errors', event.currentTarget.checked ? 'true' : null)} mb={8} />
     </Group><ErrorNotice error={requests.error} />
     <Text size="sm" c="dimmed">History stays still while you inspect it. Refresh to see new requests. All times use your browser’s timezone.</Text>
     <Text size="xs" c="dimmed">List pills show current active memberships, not which source caused a recorded outcome.</Text>
+    <Text size="xs" c="dimmed">Upstream shows the endpoint selected for a forward attempt, even if it fails. Position is its order in the configuration at the time. Cache hits were not forwarded.</Text>
     {requests.isPending ? <Skeleton height={200} /> : null}
-    <Table.ScrollContainer minWidth={850}><Table className="metrics-data">
-      <Table.Thead><Table.Tr>{['Time', 'Client', 'Domain', 'Lists now', 'Type', 'Outcome', 'Duration', 'Details'].map(label => <Table.Th key={label} className={label === 'Lists now' ? 'membership-column' : undefined}>{label}</Table.Th>)}</Table.Tr></Table.Thead>
+    <Table.ScrollContainer minWidth={1000}><Table className="metrics-data">
+      <Table.Thead><Table.Tr>{['Time', 'Client', 'Domain', 'Lists now', 'Type', 'Outcome', 'Upstream', 'Duration', 'Details'].map(label => <Table.Th key={label} className={label === 'Lists now' ? 'membership-column' : undefined}>{label}</Table.Th>)}</Table.Tr></Table.Thead>
       <Table.Tbody>{requests.data?.data.data.map(row => <Table.Tr key={row.id}>
         <Table.Td>{date(row.received_at_ms)}</Table.Td>
         <Table.Td><Link to={`/clients?client_id=${row.client_id}`}>{row.client_name ?? row.ip_address}</Link></Table.Td>
@@ -272,6 +286,7 @@ export function RequestsPage() {
         <Table.Td className="membership-column">{row.domain ? <Memberships domain={row.domain} result={memberships} window={w.query} /> : 'Unavailable'}</Table.Td>
         <Table.Td>{row.query_type === 1 ? 'A' : row.query_type === 28 ? 'AAAA' : row.query_type ?? 'Unknown'}</Table.Td>
         <Table.Td><Badge color={colors[row.resolution]} variant="light">{row.resolution}</Badge>{row.error ? <Text size="xs" c="red">Error</Text> : null}</Table.Td>
+        <Table.Td><RequestUpstream upstream={row.upstream} resolution={row.resolution} /></Table.Td>
         <Table.Td>{(row.duration_us / 1000).toFixed(2)} ms</Table.Td>
         <Table.Td><Button size="xs" variant="subtle" aria-expanded={expanded === row.id} onClick={() => setExpanded(expanded === row.id ? null : row.id)}>{expanded === row.id ? 'Hide' : 'Show'}</Button></Table.Td>
       </Table.Tr>)}</Table.Tbody>

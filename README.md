@@ -1086,7 +1086,7 @@ embedded [OpenAPI 3.1 contract](src/api/openapi.json) at `/openapi.json`.
 
 | Method and path | Behavior |
 | --- | --- |
-| `GET /status` | DNS listener readiness, worker generation, active address, revision, current operation, and saved/active agreement |
+| `GET /status` | DNS listener readiness, worker generation, active address, configured upstream transports, revision, current operation, and saved/active agreement |
 | `GET /settings` | Active `dns`, `upstream`, `cache`, and `logging` settings |
 | `PUT /settings` | Replace all four settings sections; retain records, rules, sources, and API/UI settings |
 | `GET /config` | Canonical active configuration, not the potentially different file contents |
@@ -1342,7 +1342,12 @@ clearing still requires confirmation. Layouts support narrow screens and both th
 Previous activity remains visible and marked when a telemetry refresh fails.
 Metrics refresh every ten seconds while visible. Clients supports details and inline
 naming; request history provides filters, expandable details, and pagination, and
-stays still until refreshed.
+stays still until refreshed. Its **Upstream** column shows the selected resolver
+for each forwarded request, including failed attempts. It records the upstream
+transport, dial address and port, TLS hostname when applicable, and the
+resolver’s position in the pool at the time. DoH URL paths and query strings
+are not recorded. Cached, blocked, local, and rejected requests did not contact
+an upstream. Previously recorded rows have no upstream attribution.
 
 Blocked percentage = blocked / total. Cache hit percentage =
 cached / (cached + forwarded). Empty denominators display zero. Active clients

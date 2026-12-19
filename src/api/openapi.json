@@ -5627,6 +5627,16 @@
             ],
             "additionalProperties": false
           },
+          "upstream_transports": {
+            "type": "array",
+            "description": "Distinct transports in the active upstream configuration. This does not report upstream health.",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": ["plain", "dot", "doh"]
+            }
+          },
           "revision": {
             "type": "integer",
             "minimum": 0
@@ -5647,6 +5657,7 @@
         },
         "required": [
           "dns",
+          "upstream_transports",
           "revision",
           "saved_matches_active",
           "operation_id"
@@ -6117,6 +6128,39 @@
       "RequestHistoryEntry": {
         "type": "object",
         "properties": {
+          "upstream": {
+            "type": ["object", "null"],
+            "description": "Endpoint selected for the forward attempt, even if the attempt failed. Null for requests that were not forwarded and older rows without recorded attribution. DoH URL paths and query strings are not recorded.",
+            "properties": {
+              "transport": {
+                "type": "string",
+                "enum": ["plain", "dot", "doh"],
+                "description": "Configured upstream transport. Plain includes same-endpoint UDP-to-TCP fallback."
+              },
+              "address": {
+                "type": "string",
+                "format": "ipv4"
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "tls_name": {
+                "type": ["string", "null"],
+                "format": "hostname",
+                "description": "TLS server name for DoT or DoH; null for plain DNS."
+              },
+              "position": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295,
+                "description": "One-based endpoint position in the upstream configuration at the time of the request."
+              }
+            },
+            "required": ["transport", "address", "port", "tls_name", "position"],
+            "additionalProperties": false
+          },
           "id": {
             "type": "integer",
             "format": "int64"
@@ -6203,7 +6247,8 @@
           "resolution",
           "rcode",
           "duration_us",
-          "error"
+          "error",
+          "upstream"
         ],
         "additionalProperties": false
       },

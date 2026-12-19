@@ -50,7 +50,7 @@ pub fn serve(
                 upstreams,
                 state,
                 .udp,
-                &event.resolution,
+                if (telemetry != null) &event else null,
             ) catch |err| {
                 failure = err;
                 if (err == error.Canceled) return err;

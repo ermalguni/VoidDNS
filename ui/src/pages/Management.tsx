@@ -83,7 +83,14 @@ export function OverviewPage() {
   return <Stack gap="xl">
     <MetricsOverview runtime={{ fetching: status.isFetching || cache.isFetching,
       refresh: () => Promise.all([status.refetch(), cache.refetch()]),
-      listener: status.data ? <Group gap="xs"><Badge color={status.data.data.dns.ready ? 'teal' : 'orange'} variant="light">{status.data.data.dns.ready ? 'Listener ready' : 'Listener not ready'}</Badge><Text size="sm" c="dimmed">{status.data.data.dns.listen}</Text>{status.isError ? <Text size="xs" c="orange">Previous status</Text> : null}</Group> : <Text size="sm" c="dimmed">{status.isPending ? 'Checking listener…' : 'Listener status unavailable'}</Text>,
+      listener: status.data ? <Stack gap={4}>
+        <Group gap="xs">
+          <Badge color={status.data.data.dns.ready ? 'teal' : 'orange'} variant="light">{status.data.data.dns.ready ? 'Listener ready' : 'Listener not ready'}</Badge>
+          <Text size="sm" c="dimmed">{status.data.data.dns.listen}</Text>
+          {status.isError ? <Text size="xs" c="orange">Previous status</Text> : null}
+        </Group>
+        <Text size="sm" c="dimmed">Upstream: {status.data.data.upstream_transports.map(transport => upstreamTransportLabels[transport]).join(', ')}</Text>
+      </Stack> : <Text size="sm" c="dimmed">{status.isPending ? 'Checking listener…' : 'Listener status unavailable'}</Text>,
       notices: <>
         <ErrorNotice error={status.error || cache.error || error} />
         {status.data && !status.data.data.dns.ready ? <Alert color="red" title="DNS listener not ready">The listener is not ready to accept DNS requests. Inspect the service before changing filtering rules.</Alert> : null}
@@ -140,11 +147,12 @@ type UpstreamDraft = {
   bootstrapAddress: string;
 };
 
-const upstreamTransports = [
-  { value: 'plain', label: 'Plain DNS' },
-  { value: 'dot', label: 'DNS over TLS (DoT)' },
-  { value: 'doh', label: 'DNS over HTTPS (DoH)' },
-];
+const upstreamTransportLabels = {
+  plain: 'Plain DNS',
+  dot: 'DNS over TLS (DoT)',
+  doh: 'DNS over HTTPS (DoH)',
+} satisfies Record<UpstreamTransport, string>;
+const upstreamTransports = Object.entries(upstreamTransportLabels).map(([value, label]) => ({ value, label }));
 
 function upstreamDraft(transport: UpstreamTransport, server?: UpstreamEndpoint): UpstreamDraft {
   return {

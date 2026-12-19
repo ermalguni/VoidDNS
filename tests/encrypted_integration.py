@@ -4,6 +4,7 @@ import http.client
 import json
 from pathlib import Path
 import socket
+import sqlite3
 import ssl
 import struct
 import subprocess
@@ -130,12 +131,32 @@ def check(probe, base, tls, transport, mode, expected, ids=(123,)):
             raise AssertionError(("plaintext traffic", transport, mode, datagram))
 
 
+def seed_legacy_history(database):
+    with sqlite3.connect(database) as db:
+        db.executescript("""
+            CREATE TABLE clients (
+                id INTEGER PRIMARY KEY, ip_address TEXT NOT NULL UNIQUE,
+                name TEXT, first_seen_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL
+            ) STRICT;
+            CREATE TABLE requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, client_id INTEGER NOT NULL REFERENCES clients(id),
+                received_at_ms INTEGER NOT NULL, domain TEXT, query_type INTEGER, query_class INTEGER,
+                transport TEXT NOT NULL, resolution TEXT NOT NULL, rcode INTEGER,
+                duration_us INTEGER NOT NULL, error TEXT
+            ) STRICT;
+            PRAGMA user_version=1;
+        """)
+        now = int(time.time() * 1000) - 100
+        db.execute("INSERT INTO clients VALUES (1, ?, 'Legacy client', ?, ?)", (IP, now, now))
+        db.execute("INSERT INTO requests VALUES (1, 1, ?, 'legacy.test', 1, 1, 'udp', 'forwarded', 0, 100, NULL)", (now,))
+
+
 def settings_roundtrip(app, base):
     key = base / "api.key"
     key.write_text("test-key")
     key.chmod(0o600)
-    with socket.socket() as dns, socket.socket() as api, socket.socket() as upstream:
-        for sock in (dns, api, upstream):
+    with socket.socket() as dns, socket.socket() as api, socket.socket() as upstream, socket.socket() as closed_doh:
+        for sock in (dns, api, upstream, closed_doh):
             sock.bind((IP, 0))
         dns_port, api_port, upstream_port = (s.getsockname()[1] for s in (dns, api, upstream))
         dns.close()
@@ -143,7 +164,8 @@ def settings_roundtrip(app, base):
         upstream.listen()
         upstream.settimeout(4)
         endpoint = {"transport": "dot", "address": IP, "port": upstream_port, "tls_name": HOST}
-        doh = {"transport": "doh", "url": f"https://{HOST}/dns-query", "bootstrap_address": IP}
+        doh_port = closed_doh.getsockname()[1]
+        doh = {"transport": "doh", "url": f"https://{HOST}:{doh_port}/dns-query?key=private-value", "bootstrap_address": IP}
         config = base / "voiddns.json"
         config.write_text(json.dumps({
             "schema_version": 2, "api": {"listen": {"port": api_port}, "key_file": key.name},
@@ -164,8 +186,10 @@ def settings_roundtrip(app, base):
             finally:
                 conn.close()
 
+        database = base / "history.sqlite3"
+        seed_legacy_history(database)
         with subprocess.Popen([
-            app, "--config", str(config), "--database", str(base / "history.sqlite3"), "--control-stdin",
+            app, "--config", str(config), "--database", str(database), "--control-stdin",
         ], stdin=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
                 for _ in range(100):
@@ -178,12 +202,16 @@ def settings_roundtrip(app, base):
                 else:
                     raise AssertionError("settings endpoint did not become ready")
                 assert status == 200 and settings["upstream"]["servers"] == [endpoint], settings
+                assert api_request("status")[2]["upstream_transports"] == ["dot"]
+                legacy = api_request("requests?domain=legacy.test")[2]["data"][0]
+                assert legacy["client_name"] == "Legacy client" and legacy["upstream"] is None, legacy
 
                 settings["upstream"]["servers"][0]["port"] = None
                 assert api_request("settings", "PUT", settings, revision)[0] == 400
                 settings["upstream"]["servers"][0]["port"] = str(upstream_port)
                 assert api_request("settings", "PUT", settings, revision)[0] == 400
-                settings["upstream"]["servers"] = [dict(endpoint, tls_name="new.test"), doh]
+                replacement = dict(endpoint, tls_name="new.test")
+                settings["upstream"]["servers"] = [doh, replacement, replacement]
 
                 # Change the transport pool while DNS is waiting on the old TLS handshake.
                 with socket.socket(type=socket.SOCK_DGRAM) as udp:
@@ -203,6 +231,7 @@ def settings_roundtrip(app, base):
                     time.sleep(0.02)
                 assert operation_state["status"] == "succeeded", operation_state
                 assert api_request("settings")[2] == settings
+                assert api_request("status")[2]["upstream_transports"] == ["dot", "doh"]
                 assert json.loads(config.read_text())["upstream"] == settings["upstream"]
                 with socket.socket(type=socket.SOCK_DGRAM) as udp:
                     udp.settimeout(2)
@@ -210,6 +239,25 @@ def settings_roundtrip(app, base):
                                QUESTION.replace(b"home", b"sink"), (IP, dns_port))
                     packet = udp.recv(65535)
                     assert packet[:2] == struct.pack("!H", 321) and packet[-4:] == bytes(4), packet
+                with socket.create_connection((IP, dns_port), timeout=3) as tcp:
+                    packet = struct.pack("!6H", 456, 0x100, 1, 0, 0, 0) + QUESTION.replace(b"\x04home", b"\x03doh")
+                    tcp.sendall(struct.pack("!H", len(packet)) + packet)
+                    assert tcp.recv(1) == b"", "failed upstream unexpectedly returned a DNS frame"
+                for _ in range(100):
+                    data = api_request("requests")[2]["data"]
+                    rows = {row["domain"]: row for row in data}
+                    if len(rows) == 4:
+                        break
+                    time.sleep(0.02)
+                assert rows["home.test"]["resolution"] == "forwarded" and rows["home.test"]["error"] == "Timeout"
+                assert rows["home.test"]["upstream"] == {
+                    "transport": "dot", "address": IP, "port": upstream_port, "tls_name": HOST, "position": 1,
+                }, rows
+                assert rows["doh.test"]["transport"] == "tcp" and rows["doh.test"]["error"] is not None
+                assert rows["doh.test"]["upstream"] == {
+                    "transport": "doh", "address": IP, "port": doh_port, "tls_name": HOST, "position": 1,
+                }, rows
+                assert rows["sink.test"]["resolution"] == "blocked" and rows["sink.test"]["upstream"] is None
             finally:
                 _, stderr = process.communicate(b"quit\n", timeout=5)
                 assert process.returncode == 0, stderr.decode()

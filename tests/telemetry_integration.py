@@ -130,7 +130,9 @@ def run():
             }, summary
             clients = api("/clients")[2]["data"]
             assert clients[0]["ip_address"] == "127.0.0.1", clients
-            revision = api("/status")[1]["ETag"]
+            status, headers, current = api("/status")
+            assert status == 200 and current["upstream_transports"] == ["plain"], current
+            revision = headers["ETag"]
             assert api("/clients/1", "PATCH", {"name": "Test workstation"})[0] == 428
             renamed = api("/clients/1", "PATCH", {"name": "Test workstation"}, revision)
             assert renamed[0] == 200, renamed
@@ -138,7 +140,14 @@ def run():
             first = api("/requests?limit=2")[2]
             second = api("/requests?limit=2&after=" + first["next"])[2]
             assert not ({r["id"] for r in first["data"]} & {r["id"] for r in second["data"]})
-            assert any(r["transport"] == "tcp" for r in api("/requests")[2]["data"])
+            rows = api("/requests")[2]["data"]
+            assert any(r["transport"] == "tcp" and r["resolution"] == "cached" for r in rows), rows
+            forwarded = [r for r in rows if r["resolution"] == "forwarded"]
+            assert len(forwarded) == 1 and forwarded[0]["upstream"] == {
+                "transport": "plain", "address": "127.0.0.1", "port": upstream.getsockname()[1],
+                "tls_name": None, "position": 1,
+            }, rows
+            assert all(r["upstream"] is None for r in rows if r["resolution"] != "forwarded"), rows
             for endpoint in ["/metrics/timeseries", "/metrics/domains?resolution=blocked", "/metrics/clients", "/metrics/health"]:
                 assert api(endpoint)[0] == 200, endpoint
             assert api("/metrics/summary?limit=101")[0] == 400

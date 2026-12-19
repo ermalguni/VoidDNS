@@ -26,7 +26,12 @@ const Filter = struct {
 
 const prefix =
     "WITH p(f,t,c,r,d,q,tr,e,h,cutoff) AS (VALUES(?,?,?,?,?,?,?,?,?,?)), filtered AS (" ++
-    "SELECT requests.* FROM requests,p WHERE received_at_ms>=p.f AND received_at_ms>=p.cutoff AND received_at_ms<p.t AND id<=p.h " ++
+    "SELECT id,client_id,received_at_ms,domain,resolution,duration_us,error";
+const history_columns =
+    ",query_type,query_class,transport,rcode,upstream_transport,upstream_address,upstream_port," ++
+    "upstream_tls_name,upstream_position";
+const filter_sql =
+    " FROM requests,p WHERE received_at_ms>=p.f AND received_at_ms>=p.cutoff AND received_at_ms<p.t AND id<=p.h " ++
     "AND (p.c IS NULL OR client_id=p.c) AND (p.r IS NULL OR resolution=p.r) " ++
     "AND (p.d IS NULL OR domain=p.d) AND (p.q IS NULL OR query_type=p.q) " ++
     "AND (p.tr IS NULL OR transport=p.tr) AND (p.e=0 OR error IS NOT NULL)) ";
@@ -93,9 +98,30 @@ fn read(store: *Store, a: std.mem.Allocator, request: bridge.Request) !bridge.Re
         const body = try store.reader.oneAlloc([]const u8, a, "SELECT json_object('id',id,'ip_address',ip_address,'name',name,'first_seen_at_ms',first_seen_at_ms,'last_seen_at_ms',last_seen_at_ms) FROM clients WHERE id=?", .{}, .{id}) orelse return error.NotFound;
         return .{ .body = body };
     } else if (requests_page) {
-        suffix = try std.fmt.allocPrint(a, "SELECT json_group_array(json(item)) FROM (SELECT json_object('id',r.id,'client_id',r.client_id,'ip_address',c.ip_address,'client_name',c.name,'received_at_ms',r.received_at_ms,'domain',r.domain,'query_type',r.query_type,'query_class',r.query_class,'transport',r.transport,'resolution',r.resolution,'rcode',r.rcode,'duration_us',r.duration_us,'error',r.error) AS item FROM filtered r JOIN clients c ON c.id=r.client_id WHERE r.received_at_ms<{d} OR (r.received_at_ms={d} AND r.id<{d}) ORDER BY r.received_at_ms DESC,r.id DESC LIMIT {d})", .{ f.time, f.time, if (f.last == 0) std.math.maxInt(i64) else f.last, @as(usize, f.limit) + 1 });
+        suffix = try std.fmt.allocPrint(a,
+            \\SELECT json_group_array(json(item)) FROM (
+            \\    SELECT json_object(
+            \\        'id',r.id,'client_id',r.client_id,'ip_address',c.ip_address,'client_name',c.name,
+            \\        'received_at_ms',r.received_at_ms,'domain',r.domain,'query_type',r.query_type,
+            \\        'query_class',r.query_class,'transport',r.transport,'resolution',r.resolution,
+            \\        'rcode',r.rcode,'duration_us',r.duration_us,'error',r.error,
+            \\        'upstream',CASE WHEN r.upstream_transport IS NOT NULL THEN json_object(
+            \\            'transport',r.upstream_transport,'address',r.upstream_address,
+            \\            'port',r.upstream_port,'tls_name',r.upstream_tls_name,
+            \\            'position',r.upstream_position
+            \\        ) END
+            \\    ) AS item FROM filtered r JOIN clients c ON c.id=r.client_id
+            \\    WHERE r.received_at_ms<{d} OR (r.received_at_ms={d} AND r.id<{d})
+            \\    ORDER BY r.received_at_ms DESC,r.id DESC LIMIT {d}
+            \\)
+        , .{ f.time, f.time, if (f.last == 0) std.math.maxInt(i64) else f.last, @as(usize, f.limit) + 1 });
     } else return error.NotFound;
-    const sql = try std.mem.concat(a, u8, &.{ prefix, suffix });
+    const sql = try std.mem.concat(a, u8, &.{
+        prefix,
+        if (requests_page) history_columns else "",
+        filter_sql,
+        suffix,
+    });
     const body = (try store.reader.oneDynamicAlloc([]const u8, a, sql, .{}, values)).?;
     const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{ .allocate = .alloc_always });
     var result = parsed.value;
@@ -273,6 +299,19 @@ test "history persists, metrics reconcile, cursors isolate new inserts, and rete
         var event = events.Event.begin(io, .{ 192, 0, 2, 1 }, query, .udp);
         event.received_at_ms = now - 1000 - @as(i64, @intCast(i));
         event.resolution = resolution;
+        if (resolution == .forwarded) {
+            const tls_name = "resolver.test";
+            var tls_name_buffer: [253]u8 = @splat(0);
+            @memcpy(tls_name_buffer[0..tls_name.len], tls_name);
+            event.upstream = .{
+                .transport = .dot,
+                .address = .{ 203, 0, 113, 255 },
+                .port = 853,
+                .tls_name = tls_name_buffer,
+                .tls_name_len = tls_name.len,
+                .position = 2,
+            };
+        }
         event.finish(io, null, if (resolution == .forwarded) error.Timeout else null);
         store.submit(event);
     }
@@ -298,7 +337,16 @@ test "history persists, metrics reconcile, cursors isolate new inserts, and rete
     const second = try handle(store, a, .{ .method = "GET", .path = "/api/v1/requests", .query = try std.fmt.allocPrint(a, "limit=2&after={s}", .{cursor}), .body = "", .if_match = null });
     try std.testing.expectEqual(@as(u16, 200), second.status);
     const next_page = try std.json.parseFromSlice(std.json.Value, a, second.body, .{});
-    try std.testing.expectEqual(@as(i64, 3), next_page.value.object.get("data").?.array.items[0].object.get("id").?.integer);
+    const next_rows = next_page.value.object.get("data").?.array.items;
+    const forwarded = next_rows[0].object;
+    try std.testing.expectEqual(@as(i64, 3), forwarded.get("id").?.integer);
+    const upstream = forwarded.get("upstream").?.object;
+    try std.testing.expectEqualStrings("dot", upstream.get("transport").?.string);
+    try std.testing.expectEqualStrings("203.0.113.255", upstream.get("address").?.string);
+    try std.testing.expectEqual(@as(i64, 853), upstream.get("port").?.integer);
+    try std.testing.expectEqualStrings("resolver.test", upstream.get("tls_name").?.string);
+    try std.testing.expectEqual(@as(i64, 2), upstream.get("position").?.integer);
+    try std.testing.expect(next_rows[1].object.get("upstream").? == .null);
     for ([_][]const u8{ "/api/v1/clients", "/api/v1/clients/1", "/api/v1/metrics/clients", "/api/v1/metrics/domains", "/api/v1/metrics/timeseries", "/api/v1/metrics/health" }) |endpoint| {
         const response = try handle(store, a, .{ .method = "GET", .path = endpoint, .query = "", .body = "", .if_match = null });
         try std.testing.expectEqual(@as(u16, 200), response.status);

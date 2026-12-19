@@ -37,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
         const id = try std.fmt.parseInt(u16, id_text, 10);
         @memcpy(packet[0..query.len], query);
         std.mem.writeInt(u16, packet[0..2], id, .big);
-        const response = pool.forward(io, packet[0..query.len], &packet) catch |err| {
+        const response = pool.forward(io, packet[0..query.len], &packet, null) catch |err| {
             try stdout.interface.print("{s}\n", .{@errorName(err)});
             continue;
         };

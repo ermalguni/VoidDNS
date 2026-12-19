@@ -33,7 +33,11 @@ pub const Ui = struct {
 pub const UpstreamEndpoint = union(enum) {
     plain: std.Io.net.IpAddress,
     dot: struct { address: std.Io.net.IpAddress, tls_name: []const u8 },
-    doh: struct { bootstrap_address: std.Io.net.IpAddress, url: []const u8 },
+    doh: struct {
+        bootstrap_address: std.Io.net.IpAddress,
+        url: []const u8,
+        tls_name: []const u8, // Borrows the hostname within url.
+    },
 
     pub fn eql(self: UpstreamEndpoint, other: UpstreamEndpoint) bool {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
@@ -487,15 +491,20 @@ fn endpointFromServer(
                 return diagnostic.invalid("{s}.tls_name: only allowed for DoT", .{path});
             const url = server.url orelse
                 return diagnostic.invalid("{s}.url: required for DoH", .{path});
-            const port = dohPort(url) orelse return diagnostic.invalid(
+            const authority = dohAuthority(url) orelse return diagnostic.invalid(
                 "{s}.url: expected a safe HTTPS URL with a DNS hostname and no credentials or fragment",
                 .{path},
             );
             const literal = server.bootstrap_address orelse
                 return diagnostic.invalid("{s}.bootstrap_address: required for DoH", .{path});
-            const ip = std.Io.net.IpAddress.parseIp4(literal, port) catch
+            const ip = std.Io.net.IpAddress.parseIp4(literal, authority.port) catch
                 return diagnostic.invalid("{s}.bootstrap_address: expected an IPv4 literal", .{path});
-            return .{ .doh = .{ .bootstrap_address = ip, .url = try allocator.dupe(u8, url) } };
+            const owned_url = try allocator.dupe(u8, url);
+            return .{ .doh = .{
+                .bootstrap_address = ip,
+                .url = owned_url,
+                .tls_name = owned_url[authority.host_start..authority.host_end],
+            } };
         },
     }
 }
@@ -509,7 +518,7 @@ fn validHostname(host: []const u8) bool {
     return false;
 }
 
-fn dohPort(url: []const u8) ?u16 {
+fn dohAuthority(url: []const u8) ?struct { port: u16, host_start: usize, host_end: usize } {
     const scheme = "https://";
     if (!std.mem.startsWith(u8, url, scheme)) return null;
     const rest = url[scheme.len..];
@@ -545,7 +554,7 @@ fn dohPort(url: []const u8) ?u16 {
             return null;
         }
     }
-    return port;
+    return .{ .port = port, .host_start = scheme.len, .host_end = scheme.len + colon };
 }
 
 fn address(text: []const u8, port: u16, path: []const u8, diagnostic: *Diagnostic) error{InvalidConfig}!std.Io.net.IpAddress {

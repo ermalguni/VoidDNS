@@ -394,7 +394,25 @@ pub const Management = struct {
         }
         if (eq(path, "status")) {
             if (!get) return failure(a, 405, "MethodNotAllowed", self.revision);
-            return json(a, 200, .{ .dns = .{ .ready = self.worker.listener != null and self.worker.tcp_listener != null, .generation = self.worker.generation, .listen = try std.fmt.allocPrint(a, "{f}", .{self.settings.listen_address}) }, .revision = self.revision, .saved_matches_active = if (self.job == null) @as(?bool, self.saved_matches_active) else null, .operation_id = if (self.job) |job| @as(?u64, job.id) else null }, self.revision);
+            const Transport = std.meta.Tag(config.UpstreamEndpoint);
+            const Transports = std.enums.EnumSet(Transport);
+            var active: Transports = .empty;
+            for (self.settings.upstream_endpoints) |endpoint| active.insert(std.meta.activeTag(endpoint));
+            var buffer: [Transports.len]Transport = undefined;
+            var count: usize = 0;
+            var transports = active.iterator();
+            while (transports.next()) |transport| : (count += 1) buffer[count] = transport;
+            return json(a, 200, .{
+                .dns = .{
+                    .ready = self.worker.listener != null and self.worker.tcp_listener != null,
+                    .generation = self.worker.generation,
+                    .listen = try std.fmt.allocPrint(a, "{f}", .{self.settings.listen_address}),
+                },
+                .upstream_transports = buffer[0..count],
+                .revision = self.revision,
+                .saved_matches_active = if (self.job == null) @as(?bool, self.saved_matches_active) else null,
+                .operation_id = if (self.job) |job| @as(?u64, job.id) else null,
+            }, self.revision);
         }
         if (eq(path, "policy/check")) {
             if (!get) return failure(a, 405, "MethodNotAllowed", self.revision);
