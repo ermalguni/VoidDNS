@@ -565,12 +565,51 @@ export interface components {
             /** @default 5000 */
             write_timeout_ms: number;
         };
+        /** @description Unencrypted DNS over UDP or TCP. */
+        PlainUpstreamEndpoint: {
+            /**
+             * @description Defaults to plain when omitted.
+             * @constant
+             */
+            transport?: "plain";
+            /** Format: ipv4 */
+            address: string;
+            /** @description Defaults to 53. */
+            port?: number;
+        };
+        /** @description DNS over TLS. */
+        DotUpstreamEndpoint: {
+            /** @constant */
+            transport: "dot";
+            /** Format: ipv4 */
+            address: string;
+            /** @description Defaults to 853. */
+            port?: number;
+            /**
+             * Format: hostname
+             * @description DNS name used for TLS certificate verification; IP literals are not accepted.
+             */
+            tls_name: string;
+        };
+        /** @description DNS over HTTPS. */
+        DohUpstreamEndpoint: {
+            /** @constant */
+            transport: "doh";
+            /**
+             * Format: uri
+             * @description HTTPS endpoint with a DNS hostname, no credentials or fragment, and no unsafe URL characters. Set a custom port in the URL; when omitted, the port is 443.
+             */
+            url: string;
+            /**
+             * Format: ipv4
+             * @description Numeric IPv4 address to connect to without resolving the URL hostname.
+             */
+            bootstrap_address: string;
+        };
+        UpstreamEndpoint: components["schemas"]["PlainUpstreamEndpoint"] | components["schemas"]["DotUpstreamEndpoint"] | components["schemas"]["DohUpstreamEndpoint"];
         Upstream: {
-            servers: {
-                /** Format: ipv4 */
-                address: string;
-                port?: number;
-            }[];
+            /** @description Use either all plain or all encrypted endpoints. DNS over TLS and DNS over HTTPS can be combined. */
+            servers: components["schemas"]["UpstreamEndpoint"][];
             timeout_ms?: number;
         };
         CacheSettings: {

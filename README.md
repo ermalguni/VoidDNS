@@ -367,8 +367,8 @@ No implicit file search or environment overrides are performed. Relative
 configuration paths are resolved against the working directory.
 
 The complete schema is demonstrated in [`examples/voiddns.json`](examples/voiddns.json).
-`schema_version`, non-null `api` and `ui` objects, `upstream`, `upstream.servers`,
-and each server's `address` are required. Other sections and fields use defaults:
+`schema_version`, non-null `api` and `ui` objects, `upstream`, and
+`upstream.servers` are required. Server fields depend on the upstream transport:
 
 | Field | Default | Accepted values |
 | --- | --- | --- |
@@ -379,9 +379,13 @@ and each server's `address` are required. Other sections and fields use defaults
 | `dns.tcp.idle_timeout_ms` | `10000` | Positive u32; wait for the first byte of the next frame |
 | `dns.tcp.read_timeout_ms` | `5000` | Positive u32; complete-frame deadline after its first byte |
 | `dns.tcp.write_timeout_ms` | `5000` | Positive u32; complete-response write deadline |
-| `upstream.servers` | Required | Nonempty array of address/port objects |
-| `upstream.servers[].address` | Required | IPv4 literal |
-| `upstream.servers[].port` | `53` | Integer, 1–65535 |
+| `upstream.servers` | Required | Nonempty array of upstream endpoints |
+| `upstream.servers[].transport` | `"plain"` | `"plain"`, `"dot"`, or `"doh"` |
+| `upstream.servers[].address` | Required for plain DNS and DoT | IPv4 literal |
+| `upstream.servers[].port` | `53` for plain DNS, `853` for DoT | Integer, 1–65535; for DoH set the port in `url` |
+| `upstream.servers[].tls_name` | Required for DoT | DNS hostname verified against the certificate |
+| `upstream.servers[].url` | Required for DoH | HTTPS endpoint with a DNS hostname, no credentials or fragment; port defaults to `443` |
+| `upstream.servers[].bootstrap_address` | Required for DoH | IPv4 literal to connect to without a DNS lookup |
 | `upstream.timeout_ms` | `3000` | Integer, 1–4294967295 |
 | `cache.capacity` | `4096` | Nonnegative integer fitting `usize`; zero disables caching |
 | `cache.min_positive_ttl_seconds` | `0` | Integer, 0–4294967295; minimum internal positive-response retention, zero respects upstream TTL |
@@ -410,7 +414,7 @@ For management access retain/configure `api.key_file` and use `"ui":{}` (enabled
 by default). Omission or `null` is not equivalent to disabling either object.
 
 Capacity counts cache slots, not bytes; large values still depend on available
-memory. Hostnames and IPv6 transport addresses are not supported. Binding beyond
+memory. DNS listen and upstream dial addresses are IPv4 literals. Binding beyond
 loopback exposes the DNS service to the selected network; restrict access with
 appropriate network controls.
 
@@ -879,17 +883,39 @@ tests run through `zig build test`.
 
 ## Upstream resolvers
 
-Each DNS generation owns a round-robin pool, which borrows its configuration's
-parsed IPv4 upstream address list until the worker joins. The example uses
-`1.1.1.1:53`, `8.8.8.8:53`, then repeats. There is no implicit upstream list when
-configuration is missing. Addresses are parsed before activation; an empty list
-is rejected.
+VoidDNS rotates through configured upstreams in order. The runnable example uses
+Cloudflare DoH. To combine multiple encrypted resolvers, replace the `upstream`
+section, for example:
+
+```json
+{
+  "upstream": {
+    "timeout_ms": 3000,
+    "servers": [
+      { "transport": "dot", "address": "1.1.1.1", "tls_name": "cloudflare-dns.com" },
+      { "transport": "doh", "url": "https://dns.quad9.net/dns-query", "bootstrap_address": "9.9.9.9" }
+    ]
+  }
+}
+```
+
+Use one entry for a single resolver, or combine DoT and DoH. Mixing plaintext
+and encrypted endpoints is rejected. DoT uses length-prefixed DNS over TLS;
+DoH sends DNS wire messages as HTTP/1.1 POSTs and does not follow redirects or
+use proxies. Both use system certificate authorities and verify the configured
+hostname while connecting to the configured IP. Each encrypted endpoint can
+reuse one connection. Client-facing UDP and TCP are unchanged.
 
 Only forwarded queries advance the rotation. Cache hits and local answers do not.
 An exchange failure still advances the rotation for the next query; there is no
-resolver failover within a query. A truncated upstream UDP response retries the
-same resolver over TCP. `upstream.timeout_ms` bounds the entire UDP/TCP exchange,
-including connect, framed writes, and framed reads; ignored packets do not reset it.
+resolver failover or plaintext downgrade within a query. A truncated plain UDP
+response retries the same resolver over plain TCP. `upstream.timeout_ms` bounds
+the whole exchange, including connect, TLS handshake, writes, and reads;
+ignored packets do not reset it. Endpoint changes replace the pool and clear
+the response cache. Timeout-only changes preserve connections, rotation, and cache.
+
+Run `zig build test-encrypted` for loopback interoperability tests
+(requires Python 3 and the OpenSSL command-line tool).
 
 UDP and TCP clients share the RAM cache and upstream rotation under the worker's
 runtime mutex; resolution remains serialized. Idle clients and response writes

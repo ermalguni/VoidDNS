@@ -128,6 +128,36 @@ function integerToken(raw: string, field: string, fallback: number) {
   return new RegExp(`"${field}"\\s*:\\s*(\\d+)`).exec(raw)?.[1] ?? String(fallback);
 }
 
+type UpstreamEndpoint = Schema<'UpstreamEndpoint'>;
+type UpstreamTransport = NonNullable<UpstreamEndpoint['transport']>;
+type UpstreamDraft = {
+  transport: UpstreamTransport;
+  address: string;
+  plainPort: string;
+  dotPort: string;
+  tlsName: string;
+  url: string;
+  bootstrapAddress: string;
+};
+
+const upstreamTransports = [
+  { value: 'plain', label: 'Plain DNS' },
+  { value: 'dot', label: 'DNS over TLS (DoT)' },
+  { value: 'doh', label: 'DNS over HTTPS (DoH)' },
+];
+
+function upstreamDraft(transport: UpstreamTransport, server?: UpstreamEndpoint): UpstreamDraft {
+  return {
+    transport,
+    address: server && server.transport !== 'doh' ? server.address : '',
+    plainPort: server && (server.transport === undefined || server.transport === 'plain') ? String(server.port ?? '') : '',
+    dotPort: server?.transport === 'dot' ? String(server.port ?? '') : '',
+    tlsName: server?.transport === 'dot' ? server.tls_name : '',
+    url: server?.transport === 'doh' ? server.url : '',
+    bootstrapAddress: server?.transport === 'doh' ? server.bootstrap_address : '',
+  };
+}
+
 type SettingsDraft = {
   address: string;
   port: string;
@@ -135,7 +165,7 @@ type SettingsDraft = {
   idleTimeout: string;
   readTimeout: string;
   writeTimeout: string;
-  servers: { address: string; port: string }[];
+  servers: UpstreamDraft[];
   timeout: string;
   capacity: string;
   minPositiveTtl: string;
@@ -151,7 +181,7 @@ function settingsDraft(snapshot: Snapshot<Schema<'Settings'>>): SettingsDraft {
     idleTimeout: String(settings.dns.tcp?.idle_timeout_ms ?? 10000),
     readTimeout: String(settings.dns.tcp?.read_timeout_ms ?? 5000),
     writeTimeout: String(settings.dns.tcp?.write_timeout_ms ?? 5000),
-    servers: settings.upstream.servers.map((server) => ({ address: server.address, port: String(server.port ?? 53) })),
+    servers: settings.upstream.servers.map((server) => upstreamDraft(server.transport ?? 'plain', server)),
     timeout: String(settings.upstream.timeout_ms ?? 3000),
     capacity: integerToken(snapshot.raw, 'capacity', settings.cache.capacity ?? 4096),
     minPositiveTtl: String(settings.cache.min_positive_ttl_seconds ?? 0),
@@ -168,14 +198,53 @@ function integer(value: string, min: number, max?: number) {
   return /^(0|[1-9]\d*)$/.test(value) && BigInt(value) >= BigInt(min) && (max === undefined || BigInt(value) <= BigInt(max));
 }
 
+function dnsName(value: string) {
+  const name = value.endsWith('.') ? value.slice(0, -1) : value;
+  return name.length <= 253 && /[a-z]/i.test(name)
+    && name.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label) && !/\s/.test(label));
+}
+
+function httpsEndpoint(value: string) {
+  if (/[^\x21-\x7e]/.test(value)) return false;
+  const match = /^https:\/\/([^:/?]+)(?::(\d+))?([/?].*)?$/.exec(value);
+  if (!match) return false;
+  const [, host, port, target = ''] = match;
+  return dnsName(host) && (port === undefined || (Number(port) >= 1 && Number(port) <= 65535))
+    && /^(?:[a-z0-9._~!$&'()*+,;=:@/?-]|%[0-9a-f]{2})*$/i.test(target)
+    && !/%(?:[01][0-9a-f]|7f)/i.test(target);
+}
+
+function hasMixedTransports(servers: UpstreamDraft[]) {
+  const plain = servers[0]?.transport === 'plain';
+  return servers.some((server) => (server.transport === 'plain') !== plain);
+}
+
+const mixedTransportsError = 'Plain DNS cannot be mixed with encrypted upstreams. Choose either all plain DNS, or a combination of DNS over TLS and DNS over HTTPS.';
+
+function upstreamBody(server: UpstreamDraft, index: number): UpstreamEndpoint {
+  const label = `Upstream ${index + 1}`;
+  if (server.transport === 'doh') {
+    if (!httpsEndpoint(server.url)) throw new Error(`${label} requires an HTTPS URL with a DNS hostname, no credentials or fragment, and valid URL characters and port.`);
+    if (!ipv4(server.bootstrapAddress)) throw new Error(`${label} bootstrap address must be an IPv4 literal.`);
+    return { transport: 'doh', url: server.url, bootstrap_address: server.bootstrapAddress };
+  }
+  if (!ipv4(server.address)) throw new Error(`${label} address must be an IPv4 literal.`);
+  const port = server.transport === 'dot' ? server.dotPort : server.plainPort;
+  if (port !== '' && !integer(port, 1, 65535)) throw new Error(`${label} port must be an integer from 1 to 65535.`);
+  const socket = { address: server.address, ...(port === '' ? {} : { port: Number(port) }) };
+  if (server.transport === 'dot') {
+    if (!dnsName(server.tlsName)) throw new Error(`${label} TLS name must be a DNS hostname.`);
+    return { transport: 'dot', ...socket, tls_name: server.tlsName };
+  }
+  return { transport: 'plain', ...socket };
+}
+
 function settingsBody(draft: SettingsDraft) {
   if (!ipv4(draft.address)) throw new Error('DNS listener address must be an IPv4 literal.');
   if (!integer(draft.port, 1, 65535)) throw new Error('DNS listener port must be an integer from 1 to 65535.');
   if (!draft.servers.length) throw new Error('Add at least one upstream server.');
-  draft.servers.forEach((server, index) => {
-    if (!ipv4(server.address)) throw new Error(`Upstream ${index + 1} requires an IPv4 literal.`);
-    if (!integer(server.port, 1, 65535)) throw new Error(`Upstream ${index + 1} port must be an integer from 1 to 65535.`);
-  });
+  if (hasMixedTransports(draft.servers)) throw new Error(mixedTransportsError);
+  const servers = draft.servers.map(upstreamBody);
   if (!integer(draft.timeout, 1, 4294967295)) throw new Error('Timeout must be an integer from 1 to 4294967295 milliseconds.');
   if (!integer(draft.capacity, 0)) throw new Error('Cache capacity must be a nonnegative integer, without fractions or exponent notation.');
   if (!integer(draft.minPositiveTtl, 0, 4294967295)) throw new Error('Minimum positive cache retention must be an integer from 0 to 4294967295 seconds.');
@@ -186,7 +255,7 @@ function settingsBody(draft: SettingsDraft) {
     listen: { address: draft.address, port: Number(draft.port) },
     tcp: { max_connections: Number(draft.maxConnections), idle_timeout_ms: Number(draft.idleTimeout), read_timeout_ms: Number(draft.readTimeout), write_timeout_ms: Number(draft.writeTimeout) },
   };
-  const upstream = { servers: draft.servers.map((server) => ({ address: server.address, port: Number(server.port) })), timeout_ms: Number(draft.timeout) };
+  const upstream = { servers, timeout_ms: Number(draft.timeout) };
   return new RawJson(`{"dns":${JSON.stringify(dns)},"upstream":${JSON.stringify(upstream)},"cache":{"capacity":${draft.capacity},"min_positive_ttl_seconds":${draft.minPositiveTtl}},"logging":{"level":${JSON.stringify(draft.level)}}}`);
 }
 
@@ -210,9 +279,13 @@ function SettingsEditor({ initial }: { initial: Snapshot<Schema<'Settings'>> }) 
   const [discard, setDiscard] = useState(false);
   const dirty = JSON.stringify(draft) !== baseline;
   const locked = writer.busy || reading;
+  const mixedTransports = hasMixedTransports(draft.servers);
   function update<K extends keyof SettingsDraft>(key: K, value: SettingsDraft[K]) {
     setDraft((current) => ({ ...current, [key]: value }));
     setSaved(false);
+  }
+  function updateServer(index: number, patch: Partial<UpstreamDraft>) {
+    update('servers', draft.servers.map((server, position) => position === index ? { ...server, ...patch } : server));
   }
   async function refresh() {
     setReading(true); setError(null);
@@ -255,9 +328,30 @@ function SettingsEditor({ initial }: { initial: Snapshot<Schema<'Settings'>> }) 
         </Fieldset>
         <Fieldset legend="Upstream resolvers" disabled={locked}>
           <Stack gap="md">
-            <Text size="sm" c="dimmed">Use one or more IPv4 upstreams. Changing servers clears the response cache; changing only the timeout preserves it.</Text>
-            {draft.servers.map((server, index) => <Group key={index} align="flex-start" wrap="wrap"><TextInput style={{ flex: '1 1 220px' }} label={`Upstream ${index + 1} address`} required value={server.address} onChange={(event) => update('servers', draft.servers.map((item, position) => position === index ? { ...item, address: event.currentTarget.value } : item))} /><TextInput style={{ flex: '0 1 130px' }} label={`Upstream ${index + 1} port`} required inputMode="numeric" value={server.port} onChange={(event) => update('servers', draft.servers.map((item, position) => position === index ? { ...item, port: event.currentTarget.value } : item))} /><Button mt={25} variant="subtle" color="red" disabled={draft.servers.length === 1} aria-label={`Remove upstream ${index + 1}`} onClick={() => update('servers', draft.servers.filter((_, position) => position !== index))}>Remove</Button></Group>)}
-            <Button variant="default" style={{ alignSelf: 'flex-start' }} onClick={() => update('servers', [...draft.servers, { address: '', port: '53' }])}>Add upstream</Button>
+            <Text size="sm" c="dimmed">Use all plain DNS or all encrypted upstreams. Changing servers clears the response cache; changing only the timeout preserves it.</Text>
+            {mixedTransports && <Alert color="red" role="alert">{mixedTransportsError}</Alert>}
+            {draft.servers.map((server, index) => {
+              const label = `Upstream ${index + 1}`;
+              const portField = server.transport === 'dot' ? 'dotPort' : 'plainPort';
+              const defaultPort = server.transport === 'dot' ? 853 : 53;
+              return <Fieldset legend={label} key={index}>
+                <Stack gap="sm">
+                  <SimpleGrid cols={{ base: 1, sm: 2 }}>
+                    <Select label={`${label} transport`} allowDeselect={false} disabled={locked} data={upstreamTransports} value={server.transport} onChange={(value) => { if (value) updateServer(index, { transport: value as UpstreamTransport }); }} />
+                    {server.transport === 'doh' ? <>
+                      <TextInput label={`${label} HTTPS URL`} description="Use a DNS hostname. Include a port in the URL only if it differs from 443." placeholder="https://resolver.example/dns-query" required value={server.url} onChange={(event) => updateServer(index, { url: event.currentTarget.value })} />
+                      <TextInput label={`${label} bootstrap IPv4 address`} description="Connect to this address without resolving the URL hostname." required value={server.bootstrapAddress} onChange={(event) => updateServer(index, { bootstrapAddress: event.currentTarget.value })} />
+                    </> : <>
+                      <TextInput label={`${label} address`} description="IPv4 literal" required value={server.address} onChange={(event) => updateServer(index, { address: event.currentTarget.value })} />
+                      <TextInput label={`${label} port`} description={`Leave blank to use ${defaultPort}.`} placeholder={String(defaultPort)} inputMode="numeric" value={server[portField]} onChange={(event) => updateServer(index, { [portField]: event.currentTarget.value })} />
+                      {server.transport === 'dot' && <TextInput label={`${label} TLS name`} description="DNS hostname used to verify the TLS certificate." required value={server.tlsName} onChange={(event) => updateServer(index, { tlsName: event.currentTarget.value })} />}
+                    </>}
+                  </SimpleGrid>
+                  <Button variant="subtle" color="red" style={{ alignSelf: 'flex-start' }} disabled={draft.servers.length === 1 || locked} aria-label={`Remove upstream ${index + 1}`} onClick={() => update('servers', draft.servers.filter((_, position) => position !== index))}>Remove</Button>
+                </Stack>
+              </Fieldset>;
+            })}
+            <Button variant="default" style={{ alignSelf: 'flex-start' }} onClick={() => update('servers', [...draft.servers, upstreamDraft(draft.servers[0]?.transport ?? 'plain')])}>Add upstream</Button>
             <TextInput label="Timeout (milliseconds)" description="1–4294967295" required inputMode="numeric" value={draft.timeout} onChange={(event) => update('timeout', event.currentTarget.value)} maw={420} />
           </Stack>
         </Fieldset>
@@ -270,7 +364,7 @@ function SettingsEditor({ initial }: { initial: Snapshot<Schema<'Settings'>> }) 
           </Fieldset>
           <Fieldset legend="Logging" disabled={locked}><Select label="Log level" allowDeselect={false} data={[{ value: 'err', label: 'Error' }, { value: 'warn', label: 'Warning' }, { value: 'info', label: 'Info' }, { value: 'debug', label: 'Debug' }]} value={draft.level} onChange={(value) => { if (value) update('level', value as SettingsDraft['level']); }} /></Fieldset>
         </SimpleGrid>
-        <Group><Button type="submit" loading={writer.busy} disabled={reading || needsReview || !dirty}>Save & activate settings</Button><Text size="sm" c="dimmed">All four sections are replaced together.</Text></Group>
+        <Group><Button type="submit" loading={writer.busy} disabled={reading || needsReview || !dirty || mixedTransports}>Save & activate settings</Button><Text size="sm" c="dimmed">All four sections are replaced together.</Text></Group>
       </Stack>
     </form>
     <Modal opened={discard} onClose={() => setDiscard(false)} title="Discard your settings draft?">

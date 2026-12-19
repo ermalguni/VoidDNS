@@ -12,6 +12,7 @@ const policy = @import("../policy/policy.zig");
 const message = @import("../dns/message.zig");
 const log = std.log.scoped(.resolver);
 const Resolution = @import("../telemetry/event.zig").Resolution;
+const Endpoint = @import("../config/config.zig").UpstreamEndpoint;
 
 pub const Transport = enum { udp, tcp };
 
@@ -151,8 +152,9 @@ test "explicit blocks override allows and local records with zero TTL sinkholes 
     try state.domains.block("HOME.TEST.");
     var cache = try Cache.init(std.testing.allocator, 16);
     defer cache.deinit();
-    const addresses = [_]std.Io.net.IpAddress{try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53)};
-    var upstreams = try UpstreamPool.init(&addresses, 3000);
+    const endpoints = [_]Endpoint{.{ .plain = try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53) }};
+    var upstreams = try UpstreamPool.init(std.testing.allocator, &endpoints, 3000);
+    defer upstreams.deinit();
     const records = [_]Record{
         .{ .name = "home.test", .addresses = .{ .a = &.{.{ 192, 0, 2, 10 }} } },
         .{ .name = "home.test", .addresses = .{ .aaaa = &.{@splat(1)} } },
@@ -209,8 +211,9 @@ test "cached upstream answers cannot bypass a new explicit or imported block" {
         } else {
             try state.domains.block("home.test");
         }
-        const addresses = [_]std.Io.net.IpAddress{try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53)};
-        var upstreams = try UpstreamPool.init(&addresses, 3000);
+        const endpoints = [_]Endpoint{.{ .plain = try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53) }};
+        var upstreams = try UpstreamPool.init(std.testing.allocator, &endpoints, 3000);
+        defer upstreams.deinit();
         const response = try resolve(std.testing.io, test_query, &buffer, &cache, &upstreams, &state, .udp);
         try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, response[response.len - 4 ..]);
         try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, response[test_query.len + 6 ..][0..4], .big));
@@ -227,8 +230,9 @@ test "allows bypass imported blocks while local answers precede imports and cach
     const question = try decode.question(test_query);
     const upstream_answer = try encode.address(&question, &.{ 192, 0, 2, 20 }, 60, &buffer);
     try cache.put(CacheKey.fromQuery(test_query).?, upstream_answer, std.Io.Clock.awake.now(std.testing.io).toSeconds());
-    const addresses = [_]std.Io.net.IpAddress{try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53)};
-    var upstreams = try UpstreamPool.init(&addresses, 3000);
+    const endpoints = [_]Endpoint{.{ .plain = try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53) }};
+    var upstreams = try UpstreamPool.init(std.testing.allocator, &endpoints, 3000);
+    defer upstreams.deinit();
     const records = [_]Record{.{ .name = "home.test", .addresses = .{ .a = &.{.{ 192, 0, 2, 10 }} } }};
     state.records = &records;
 
@@ -254,8 +258,9 @@ test "COOKIE normalization preserves local responses and request IDs without cac
     defer state.deinit();
     var cache = try Cache.init(std.testing.allocator, 16);
     defer cache.deinit();
-    const addresses = [_]std.Io.net.IpAddress{try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53)};
-    var upstreams = try UpstreamPool.init(&addresses, 3000);
+    const endpoints = [_]Endpoint{.{ .plain = try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53) }};
+    var upstreams = try UpstreamPool.init(std.testing.allocator, &endpoints, 3000);
+    defer upstreams.deinit();
     const records = [_]Record{.{ .name = "home.test", .addresses = .{ .a = &.{.{ 192, 0, 2, 10 }} } }};
     state.records = &records;
     for ([_][]const u8{ "abcdefgh", "12345678" }, 0..) |cookie, i| {
@@ -281,8 +286,9 @@ test "policy does not bypass signed COOKIE and malformed option rejection" {
     try state.domains.block("home.test");
     var cache = try Cache.init(std.testing.allocator, 0);
     defer cache.deinit();
-    const addresses = [_]std.Io.net.IpAddress{try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53)};
-    var upstreams = try UpstreamPool.init(&addresses, 3000);
+    const endpoints = [_]Endpoint{.{ .plain = try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53) }};
+    var upstreams = try UpstreamPool.init(std.testing.allocator, &endpoints, 3000);
+    defer upstreams.deinit();
     var buffer: [512]u8 = undefined;
     const signed = prefix ++ "abcdefgh" ++ "\x00\x00\xfa\x00\xff\x00\x00\x00\x00\x00\x00";
     @memcpy(buffer[0..signed.len], signed);
@@ -307,8 +313,9 @@ test "local RRsets return every address in order with shared TTL and matching fa
     defer state.deinit();
     var cache = try Cache.init(std.testing.allocator, 0);
     defer cache.deinit();
-    const upstream_addresses = [_]std.Io.net.IpAddress{try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53)};
-    var upstreams = try UpstreamPool.init(&upstream_addresses, 3000);
+    const endpoints = [_]Endpoint{.{ .plain = try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53) }};
+    var upstreams = try UpstreamPool.init(std.testing.allocator, &endpoints, 3000);
+    defer upstreams.deinit();
     const records = [_]Record{
         .{
             .name = "home.test",
@@ -360,8 +367,9 @@ test "local RRsets truncate atomically at legacy EDNS and output buffer limits" 
     defer state.deinit();
     var cache = try Cache.init(std.testing.allocator, 0);
     defer cache.deinit();
-    const upstream_addresses = [_]std.Io.net.IpAddress{try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53)};
-    var upstreams = try UpstreamPool.init(&upstream_addresses, 3000);
+    const endpoints = [_]Endpoint{.{ .plain = try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53) }};
+    var upstreams = try UpstreamPool.init(std.testing.allocator, &endpoints, 3000);
+    defer upstreams.deinit();
     var ipv4: [16][4]u8 = undefined;
     var ipv6: [16][16]u8 = undefined;
     for (&ipv4, &ipv6, 0..) |*a, *aaaa, i| {
@@ -447,8 +455,9 @@ test "UDP cached responses truncate at the client limit without replacing the co
     defer state.deinit();
     var cache = try Cache.init(std.testing.allocator, 1);
     defer cache.deinit();
-    const addresses = [_]std.Io.net.IpAddress{try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53)};
-    var upstreams = try UpstreamPool.init(&addresses, 3000);
+    const endpoints = [_]Endpoint{.{ .plain = try std.Io.net.IpAddress.parseIp4("192.0.2.1", 53) }};
+    var upstreams = try UpstreamPool.init(std.testing.allocator, &endpoints, 3000);
+    defer upstreams.deinit();
     // Upstream RRsets are not restricted to the managed-record 16-address cap.
     const ipv4: [32][4]u8 = @splat(.{ 192, 0, 2, 10 });
     const record: Record = .{ .name = "home.test", .addresses = .{ .a = &ipv4 } };
@@ -510,8 +519,9 @@ test "oversized UDP upstream answer is cached in full before downstream truncati
     defer state.deinit();
     var cache = try Cache.init(std.testing.allocator, 1);
     defer cache.deinit();
-    const addresses = [_]std.Io.net.IpAddress{socket.address};
-    var upstreams = try UpstreamPool.init(&addresses, 3000);
+    const endpoints = [_]Endpoint{.{ .plain = socket.address }};
+    var upstreams = try UpstreamPool.init(std.testing.allocator, &endpoints, 3000);
+    defer upstreams.deinit();
     var buffer: [1232]u8 = undefined;
     @memcpy(buffer[0..test_query.len], test_query);
     const truncated = try resolve(io, buffer[0..test_query.len], &buffer, &cache, &upstreams, &state, .udp);

@@ -150,8 +150,8 @@ test "manager owns its path and saves valid definitions without source IO" {
     defer loaded.deinit();
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 2 }, loaded.listen_address.ip4.bytes);
     try std.testing.expectEqual(@as(u16, 5353), loaded.listen_address.ip4.port);
-    try std.testing.expectEqual([4]u8{ 8, 8, 8, 8 }, loaded.upstream_addresses[0].ip4.bytes);
-    try std.testing.expectEqual(@as(u16, 9953), loaded.upstream_addresses[0].ip4.port);
+    try std.testing.expectEqual([4]u8{ 8, 8, 8, 8 }, loaded.upstream_endpoints[0].plain.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 9953), loaded.upstream_endpoints[0].plain.ip4.port);
     try std.testing.expectEqual(@as(u32, 1250), loaded.upstream_timeout_ms);
     try std.testing.expectEqual(@as(usize, 17), loaded.cache_capacity);
     try std.testing.expectEqual(std.math.maxInt(u32), loaded.cache_min_positive_ttl_seconds);
@@ -195,6 +195,40 @@ test "manager owns its path and saves valid definitions without source IO" {
     try std.testing.expect((try iterator.next(io)) == null);
 }
 
+test "manager saves encrypted upstreams without persisting an extra DoH port" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = minimal_json });
+    const path = try tmp.dir.realPathFileAlloc(io, "config.json", allocator);
+    defer allocator.free(path);
+    var manager = try Manager.init(allocator, path);
+    defer manager.deinit();
+    var replacement = minimal_document;
+    replacement.upstream.servers = &.{
+        .{
+            .transport = .dot,
+            .address = "192.0.2.1",
+            .port = 8853,
+            .tls_name = "resolver.example",
+        },
+        .{
+            .transport = .doh,
+            .bootstrap_address = "192.0.2.2",
+            .url = "https://resolver.example:8443/dns-query",
+        },
+    };
+    var diagnostic: config.Diagnostic = .{};
+    try manager.save(io, &replacement, &diagnostic);
+    var loaded = try manager.load(io, &diagnostic);
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(u16, 8853), loaded.upstream_endpoints[0].dot.address.getPort());
+    try std.testing.expectEqualStrings("resolver.example", loaded.upstream_endpoints[0].dot.tls_name);
+    try std.testing.expectEqual(@as(u16, 8443), loaded.upstream_endpoints[1].doh.bootstrap_address.getPort());
+    try std.testing.expectEqualStrings(replacement.upstream.servers[1].url.?, loaded.upstream_endpoints[1].doh.url);
+}
+
 test "invalid saves preserve original bytes and create no temporary files" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -212,6 +246,12 @@ test "invalid saves preserve original bytes and create no temporary files" {
     try expectContents(tmp.dir, "config.json", minimal_json);
     invalid = minimal_document;
     invalid.upstream.servers = &.{};
+    try std.testing.expectError(error.InvalidConfig, manager.save(io, &invalid, &diagnostic));
+    try expectContents(tmp.dir, "config.json", minimal_json);
+    invalid.upstream.servers = &.{
+        .{ .address = "1.1.1.1" },
+        .{ .transport = .dot, .address = "192.0.2.1", .tls_name = "resolver.example" },
+    };
     try std.testing.expectError(error.InvalidConfig, manager.save(io, &invalid, &diagnostic));
     try expectContents(tmp.dir, "config.json", minimal_json);
     invalid = minimal_document;

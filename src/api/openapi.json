@@ -4802,29 +4802,108 @@
         "required": [],
         "additionalProperties": false
       },
+      "PlainUpstreamEndpoint": {
+        "type": "object",
+        "description": "Unencrypted DNS over UDP or TCP.",
+        "properties": {
+          "transport": {
+            "type": "string",
+            "const": "plain",
+            "description": "Defaults to plain when omitted."
+          },
+          "address": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Defaults to 53."
+          }
+        },
+        "required": ["address"],
+        "additionalProperties": false
+      },
+      "DotUpstreamEndpoint": {
+        "type": "object",
+        "description": "DNS over TLS.",
+        "properties": {
+          "transport": {
+            "type": "string",
+            "const": "dot"
+          },
+          "address": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Defaults to 853."
+          },
+          "tls_name": {
+            "type": "string",
+            "format": "hostname",
+            "description": "DNS name used for TLS certificate verification; IP literals are not accepted."
+          }
+        },
+        "required": ["transport", "address", "tls_name"],
+        "additionalProperties": false
+      },
+      "DohUpstreamEndpoint": {
+        "type": "object",
+        "description": "DNS over HTTPS.",
+        "properties": {
+          "transport": {
+            "type": "string",
+            "const": "doh"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://",
+            "description": "HTTPS endpoint with a DNS hostname, no credentials or fragment, and no unsafe URL characters. Set a custom port in the URL; when omitted, the port is 443."
+          },
+          "bootstrap_address": {
+            "type": "string",
+            "format": "ipv4",
+            "description": "Numeric IPv4 address to connect to without resolving the URL hostname."
+          }
+        },
+        "required": ["transport", "url", "bootstrap_address"],
+        "additionalProperties": false
+      },
+      "UpstreamEndpoint": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/PlainUpstreamEndpoint" },
+          { "$ref": "#/components/schemas/DotUpstreamEndpoint" },
+          { "$ref": "#/components/schemas/DohUpstreamEndpoint" }
+        ]
+      },
       "Upstream": {
         "type": "object",
         "properties": {
           "servers": {
             "type": "array",
             "minItems": 1,
+            "description": "Use either all plain or all encrypted endpoints. DNS over TLS and DNS over HTTPS can be combined.",
             "items": {
-              "type": "object",
-              "properties": {
-                "address": {
-                  "type": "string",
-                  "format": "ipv4"
-                },
-                "port": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 65535
+              "$ref": "#/components/schemas/UpstreamEndpoint"
+            },
+            "not": {
+              "allOf": [
+                { "contains": { "$ref": "#/components/schemas/PlainUpstreamEndpoint" } },
+                {
+                  "contains": {
+                    "anyOf": [
+                      { "$ref": "#/components/schemas/DotUpstreamEndpoint" },
+                      { "$ref": "#/components/schemas/DohUpstreamEndpoint" }
+                    ]
+                  }
                 }
-              },
-              "required": [
-                "address"
-              ],
-              "additionalProperties": false
+              ]
             }
           },
           "timeout_ms": {

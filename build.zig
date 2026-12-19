@@ -172,6 +172,22 @@ pub fn build(b: *std.Build) void {
     const lists_step = b.step("test-lists", "Test durable list snapshots with localhost DNS and HTTP");
     lists_step.dependOn(&lists_integration.step);
 
+    const encrypted_probe = b.addExecutable(.{
+        .name = "encrypted-upstream-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/test_encrypted.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "sqlite", .module = sqlite }},
+        }),
+    });
+    const encrypted_integration = b.addSystemCommand(&.{"python3"});
+    encrypted_integration.addFileArg(b.path("tests/encrypted_integration.py"));
+    encrypted_integration.addArtifactArg(encrypted_probe);
+    encrypted_integration.addArtifactArg(exe);
+    const encrypted_step = b.step("test-encrypted", "Test DoT and DoH interoperability on loopback");
+    encrypted_step.dependOn(&encrypted_integration.step);
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means

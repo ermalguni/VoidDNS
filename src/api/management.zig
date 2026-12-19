@@ -270,7 +270,7 @@ pub const Management = struct {
             };
         }
         plan.commit(self.state, self.settings, candidate);
-        if (!runtime.upstreams_changed) std.mem.swap([]const std.Io.net.IpAddress, &self.settings.upstream_addresses, &candidate.upstream_addresses);
+        if (!runtime.upstreams_changed) std.mem.swap([]const config.UpstreamEndpoint, &self.settings.upstream_endpoints, &candidate.upstream_endpoints);
         if (runtime.needsLock()) runtime.commit(self.worker);
         self.worker.setTcp(self.io, candidate.dns_tcp);
         std.mem.swap(config.Config, self.settings, candidate);
@@ -447,7 +447,11 @@ pub const Management = struct {
                     .body = try std.json.Stringify.valueAlloc(a, doc, .{ .emit_null_optional_fields = false }),
                     .revision = self.revision,
                 };
-                return json(a, 200, settingsView(doc), self.revision);
+                return .{
+                    .status = 200,
+                    .body = try std.json.Stringify.valueAlloc(a, settingsView(doc), .{ .emit_null_optional_fields = false }),
+                    .revision = self.revision,
+                };
             }
             if (try self.precondition(a, request)) |response| return response;
             if (eq(path, "config")) {
@@ -455,11 +459,12 @@ pub const Management = struct {
                 const parsed = document.parse(a, request.body, &diagnostic) catch |err| return failure(a, 400, if (diagnostic.len != 0) diagnostic.text() else @errorName(err), self.revision);
                 doc = parsed.value;
             } else {
-                const replacement = try parseBody(Settings, a, request.body);
-                doc.dns = replacement.dns;
-                doc.upstream = replacement.upstream;
-                doc.cache = replacement.cache;
-                doc.logging = replacement.logging;
+                var diagnostic: config.Diagnostic = .{};
+                const parsed = document.parseConfigShape(Settings, a, request.body, &diagnostic) catch |err| return failure(a, 400, if (diagnostic.len != 0) diagnostic.text() else @errorName(err), self.revision);
+                doc.dns = parsed.value.dns;
+                doc.upstream = parsed.value.upstream;
+                doc.cache = parsed.value.cache;
+                doc.logging = parsed.value.logging;
             }
             return self.saveDocument(a, doc, null);
         }

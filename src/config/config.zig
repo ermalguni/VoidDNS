@@ -30,6 +30,35 @@ pub const Ui = struct {
     enabled: bool = true,
 };
 
+pub const UpstreamEndpoint = union(enum) {
+    plain: std.Io.net.IpAddress,
+    dot: struct { address: std.Io.net.IpAddress, tls_name: []const u8 },
+    doh: struct { bootstrap_address: std.Io.net.IpAddress, url: []const u8 },
+
+    pub fn eql(self: UpstreamEndpoint, other: UpstreamEndpoint) bool {
+        if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
+        return switch (self) {
+            .plain => |ip| ip.eql(&other.plain),
+            .dot => |endpoint| endpoint.address.eql(&other.dot.address) and
+                std.mem.eql(u8, endpoint.tls_name, other.dot.tls_name),
+            .doh => |endpoint| endpoint.bootstrap_address.eql(&other.doh.bootstrap_address) and
+                std.mem.eql(u8, endpoint.url, other.doh.url),
+        };
+    }
+
+    fn deinit(self: UpstreamEndpoint, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .plain => {},
+            .dot => |endpoint| allocator.free(endpoint.tls_name),
+            .doh => |endpoint| allocator.free(endpoint.url),
+        }
+    }
+};
+
+fn freeEndpoints(allocator: std.mem.Allocator, endpoints: []const UpstreamEndpoint) void {
+    for (endpoints) |endpoint| endpoint.deinit(allocator);
+}
+
 /// Owns typed configuration definitions and paths, never runtime filtering state.
 pub const Config = struct {
     pub const Tcp = struct {
@@ -41,7 +70,7 @@ pub const Config = struct {
 
     listen_address: std.Io.net.IpAddress,
     dns_tcp: Tcp = .{},
-    upstream_addresses: []const std.Io.net.IpAddress,
+    upstream_endpoints: []const UpstreamEndpoint,
     upstream_timeout_ms: u32,
     cache_capacity: usize,
     cache_min_positive_ttl_seconds: u32 = 0,
@@ -60,7 +89,8 @@ pub const Config = struct {
         freeRecords(self.allocator, self.records);
         self.allocator.free(self.records);
         self.allocator.free(self.base_dir);
-        self.allocator.free(self.upstream_addresses);
+        freeEndpoints(self.allocator, self.upstream_endpoints);
+        self.allocator.free(self.upstream_endpoints);
         self.* = undefined;
     }
 
@@ -161,15 +191,25 @@ pub fn fromDocument(
     if (servers.len == 0) return diagnostic.invalid("upstream.servers: expected at least one server", .{});
     if (document.upstream.timeout_ms == 0) return diagnostic.invalid("upstream.timeout_ms: expected a positive timeout", .{});
 
-    const addresses = allocator.alloc(std.Io.net.IpAddress, servers.len) catch |err| {
+    const endpoints = allocator.alloc(UpstreamEndpoint, servers.len) catch |err| {
         diagnostic.set("upstream.servers: {s}", .{@errorName(err)});
         return err;
     };
-    errdefer allocator.free(addresses);
+    errdefer allocator.free(endpoints);
+    var initialized: usize = 0;
+    errdefer freeEndpoints(allocator, endpoints[0..initialized]);
+    const plaintext = servers[0].transport == .plain;
     for (servers, 0..) |server, index| {
         var path_buffer: [64]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buffer, "upstream.servers[{d}]", .{index}) catch unreachable;
-        addresses[index] = try address(server.address, server.port, path, diagnostic);
+        if ((server.transport == .plain) != plaintext) {
+            return diagnostic.invalid("{s}.transport: cannot mix plaintext and encrypted upstreams", .{path});
+        }
+        endpoints[index] = endpointFromServer(allocator, server, path, diagnostic) catch |err| {
+            if (err == error.OutOfMemory) diagnostic.set("{s}: {s}", .{ path, @errorName(err) });
+            return err;
+        };
+        initialized += 1;
     }
 
     var definitions = definitions_module.fromDocument(allocator, document) catch |err| {
@@ -218,7 +258,7 @@ pub fn fromDocument(
     return .{
         .listen_address = listen_address,
         .dns_tcp = document.dns.tcp,
-        .upstream_addresses = addresses,
+        .upstream_endpoints = endpoints,
         .upstream_timeout_ms = document.upstream.timeout_ms,
         .cache_capacity = document.cache.capacity,
         .cache_min_positive_ttl_seconds = document.cache.min_positive_ttl_seconds,
@@ -259,10 +299,25 @@ pub fn toDocument(allocator: std.mem.Allocator, self: *const Config) !Document {
         .cache = .{ .capacity = self.cache_capacity, .min_positive_ttl_seconds = self.cache_min_positive_ttl_seconds },
         .logging = .{ .level = self.log_level },
     };
-    const Server = std.meta.Elem(@FieldType(@FieldType(Document, "upstream"), "servers"));
-    const servers = try allocator.alloc(Server, self.upstream_addresses.len);
-    for (servers, self.upstream_addresses) |*server, ip| {
-        server.* = .{ .address = try ip4Text(allocator, ip.ip4.bytes), .port = ip.getPort() };
+    const servers = try allocator.alloc(Document.UpstreamServer, self.upstream_endpoints.len);
+    for (servers, self.upstream_endpoints) |*server, endpoint| {
+        server.* = switch (endpoint) {
+            .plain => |ip| .{
+                .address = try ip4Text(allocator, ip.ip4.bytes),
+                .port = ip.getPort(),
+            },
+            .dot => |dot| .{
+                .transport = .dot,
+                .address = try ip4Text(allocator, dot.address.ip4.bytes),
+                .port = dot.address.getPort(),
+                .tls_name = try allocator.dupe(u8, dot.tls_name),
+            },
+            .doh => |doh| .{
+                .transport = .doh,
+                .bootstrap_address = try ip4Text(allocator, doh.bootstrap_address.ip4.bytes),
+                .url = try allocator.dupe(u8, doh.url),
+            },
+        };
     }
     result.upstream.servers = servers;
     const api = self.api;
@@ -396,7 +451,104 @@ fn recordAddresses(
     return allocator.dupe([size]u8, unique[0..count]);
 }
 
-fn address(text: []const u8, port: u16, path: []const u8, diagnostic: *Diagnostic) !std.Io.net.IpAddress {
+fn endpointFromServer(
+    allocator: std.mem.Allocator,
+    server: Document.UpstreamServer,
+    path: []const u8,
+    diagnostic: *Diagnostic,
+) error{ InvalidConfig, OutOfMemory }!UpstreamEndpoint {
+    switch (server.transport) {
+        .plain, .dot => {
+            if (server.url != null)
+                return diagnostic.invalid("{s}.url: only allowed for DoH", .{path});
+            if (server.bootstrap_address != null)
+                return diagnostic.invalid("{s}.bootstrap_address: only allowed for DoH", .{path});
+            const literal = server.address orelse
+                return diagnostic.invalid("{s}.address: required", .{path});
+            const default_port: u16 = if (server.transport == .dot) 853 else 53;
+            const ip = try address(literal, server.port orelse default_port, path, diagnostic);
+            if (server.transport == .plain) {
+                if (server.tls_name != null)
+                    return diagnostic.invalid("{s}.tls_name: only allowed for DoT", .{path});
+                return .{ .plain = ip };
+            }
+            const tls_name = server.tls_name orelse
+                return diagnostic.invalid("{s}.tls_name: required for DoT", .{path});
+            if (!validHostname(tls_name))
+                return diagnostic.invalid("{s}.tls_name: expected a DNS hostname", .{path});
+            return .{ .dot = .{ .address = ip, .tls_name = try allocator.dupe(u8, tls_name) } };
+        },
+        .doh => {
+            if (server.address != null)
+                return diagnostic.invalid("{s}.address: use bootstrap_address for DoH", .{path});
+            if (server.port != null)
+                return diagnostic.invalid("{s}.port: specify a DoH port in the URL", .{path});
+            if (server.tls_name != null)
+                return diagnostic.invalid("{s}.tls_name: only allowed for DoT", .{path});
+            const url = server.url orelse
+                return diagnostic.invalid("{s}.url: required for DoH", .{path});
+            const port = dohPort(url) orelse return diagnostic.invalid(
+                "{s}.url: expected a safe HTTPS URL with a DNS hostname and no credentials or fragment",
+                .{path},
+            );
+            const literal = server.bootstrap_address orelse
+                return diagnostic.invalid("{s}.bootstrap_address: required for DoH", .{path});
+            const ip = std.Io.net.IpAddress.parseIp4(literal, port) catch
+                return diagnostic.invalid("{s}.bootstrap_address: expected an IPv4 literal", .{path});
+            return .{ .doh = .{ .bootstrap_address = ip, .url = try allocator.dupe(u8, url) } };
+        },
+    }
+}
+
+fn validHostname(host: []const u8) bool {
+    std.Io.net.HostName.validate(host) catch return false;
+    // Do not accept IPv4 literals or wholly numeric aliases as certificate names.
+    for (host) |byte| {
+        if (std.ascii.isAlphabetic(byte)) return true;
+    }
+    return false;
+}
+
+fn dohPort(url: []const u8) ?u16 {
+    const scheme = "https://";
+    if (!std.mem.startsWith(u8, url, scheme)) return null;
+    const rest = url[scheme.len..];
+    const end = std.mem.findAny(u8, rest, "/?") orelse rest.len;
+    const authority = rest[0..end];
+    const colon = std.mem.indexOfScalar(u8, authority, ':') orelse authority.len;
+    if (!validHostname(authority[0..colon])) return null;
+
+    var port: u16 = 443;
+    if (colon < authority.len) {
+        const digits = authority[colon + 1 ..];
+        for (digits) |digit| {
+            if (!std.ascii.isDigit(digit)) return null;
+        }
+        port = std.fmt.parseInt(u16, digits, 10) catch return null;
+        if (port == 0) return null;
+    }
+
+    // Only RFC 3986 path/query characters may be written to the HTTP request.
+    var cursor = end;
+    while (cursor < rest.len) : (cursor += 1) {
+        const byte = rest[cursor];
+        if (byte == '%') {
+            if (rest.len - cursor < 3) return null;
+            const hi = std.fmt.charToDigit(rest[cursor + 1], 16) catch return null;
+            const lo = std.fmt.charToDigit(rest[cursor + 2], 16) catch return null;
+            const decoded = (hi << 4) | lo;
+            if (decoded < 0x20 or decoded == 0x7f) return null;
+            cursor += 2;
+        } else if (!std.ascii.isAlphanumeric(byte) and
+            std.mem.indexOfScalar(u8, "-._~!$&'()*+,;=:@/?", byte) == null)
+        {
+            return null;
+        }
+    }
+    return port;
+}
+
+fn address(text: []const u8, port: u16, path: []const u8, diagnostic: *Diagnostic) error{InvalidConfig}!std.Io.net.IpAddress {
     if (port == 0) return diagnostic.invalid("{s}.port: expected a positive port", .{path});
     return std.Io.net.IpAddress.parseIp4(text, port) catch
         diagnostic.invalid("{s}.address: expected an IPv4 literal (for example 192.0.2.1)", .{path});
@@ -417,9 +569,9 @@ test "minimal configuration applies every optional default" {
     defer config.deinit();
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, config.listen_address.ip4.bytes);
     try std.testing.expectEqual(@as(u16, 53), config.listen_address.ip4.port);
-    try std.testing.expectEqual(@as(usize, 1), config.upstream_addresses.len);
-    try std.testing.expectEqual([4]u8{ 1, 1, 1, 1 }, config.upstream_addresses[0].ip4.bytes);
-    try std.testing.expectEqual(@as(u16, 53), config.upstream_addresses[0].ip4.port);
+    try std.testing.expectEqual(@as(usize, 1), config.upstream_endpoints.len);
+    try std.testing.expectEqual([4]u8{ 1, 1, 1, 1 }, config.upstream_endpoints[0].plain.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 53), config.upstream_endpoints[0].plain.ip4.port);
     try std.testing.expectEqual(@as(u32, 3000), config.upstream_timeout_ms);
     try std.testing.expectEqual(@as(usize, 4096), config.cache_capacity);
     try std.testing.expectEqual(std.log.Level.info, config.log_level);
@@ -440,11 +592,11 @@ test "explicit configuration owns addresses and preserves upstream order" {
     @memset(input, 0);
     try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, config.listen_address.ip4.bytes);
     try std.testing.expectEqual(@as(u16, 65535), config.listen_address.ip4.port);
-    try std.testing.expectEqual(@as(usize, 2), config.upstream_addresses.len);
-    try std.testing.expectEqual([4]u8{ 192, 0, 2, 1 }, config.upstream_addresses[0].ip4.bytes);
-    try std.testing.expectEqual(@as(u16, 1), config.upstream_addresses[0].ip4.port);
-    try std.testing.expectEqual([4]u8{ 8, 8, 8, 8 }, config.upstream_addresses[1].ip4.bytes);
-    try std.testing.expectEqual(@as(u16, 53), config.upstream_addresses[1].ip4.port);
+    try std.testing.expectEqual(@as(usize, 2), config.upstream_endpoints.len);
+    try std.testing.expectEqual([4]u8{ 192, 0, 2, 1 }, config.upstream_endpoints[0].plain.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 1), config.upstream_endpoints[0].plain.ip4.port);
+    try std.testing.expectEqual([4]u8{ 8, 8, 8, 8 }, config.upstream_endpoints[1].plain.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 53), config.upstream_endpoints[1].plain.ip4.port);
     try std.testing.expectEqual(std.math.maxInt(u32), config.upstream_timeout_ms);
     try std.testing.expectEqual(@as(usize, 0), config.cache_capacity);
     try std.testing.expectEqual(std.log.Level.debug, config.log_level);
@@ -598,14 +750,163 @@ test "parse and load accept exactly 1 MiB and reject larger input" {
     try std.testing.expectError(error.FileNotFound, load(std.testing.allocator, std.testing.io, path, &diagnostic));
 }
 
-fn parseWithFailingAllocator(allocator: std.mem.Allocator) !void {
+const upstream_json_prefix =
+    "{\"schema_version\":2,\"api\":{\"enabled\":false},\"ui\":{\"enabled\":false},\"upstream\":{\"servers\":";
+const encrypted_json = upstream_json_prefix ++
+    \\[{"transport":"dot","address":"192.0.2.1","tls_name":"Resolver.Example."},
+    \\ {"transport":"doh","bootstrap_address":"192.0.2.2","url":"https://dns.example/dns-query?foo=%2F"},
+    \\ {"transport":"doh","bootstrap_address":"192.0.2.3","url":"https://dns.example:8443"}]}}
+;
+
+fn parseWithFailingAllocator(allocator: std.mem.Allocator, json: []const u8) !void {
     var diagnostic: Diagnostic = .{};
-    var config = try parse(allocator, minimal_json, ".", &diagnostic);
+    var config = try parse(allocator, json, ".", &diagnostic);
     defer config.deinit();
 }
 
-test "allocation failures release partial parser and address ownership" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseWithFailingAllocator, .{});
+test "allocation failures release partial parser and endpoint ownership" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseWithFailingAllocator, .{minimal_json});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseWithFailingAllocator, .{encrypted_json});
+}
+
+test "encrypted upstream round trip preserves per-transport settings and owns strings" {
+    const allocator = std.testing.allocator;
+    var diagnostic: Diagnostic = .{};
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const canonical = blk: {
+        const input = try allocator.dupe(u8, encrypted_json);
+        defer allocator.free(input);
+        var original = try parse(allocator, input, ".", &diagnostic);
+        defer original.deinit();
+        @memset(input, 0);
+        const endpoints = original.upstream_endpoints;
+        try std.testing.expectEqual(@as(usize, 3), endpoints.len);
+        try std.testing.expectEqualStrings("Resolver.Example.", endpoints[0].dot.tls_name);
+        try std.testing.expectEqual(@as(u16, 853), endpoints[0].dot.address.getPort());
+        try std.testing.expectEqualStrings("https://dns.example/dns-query?foo=%2F", endpoints[1].doh.url);
+        try std.testing.expectEqual([4]u8{ 192, 0, 2, 2 }, endpoints[1].doh.bootstrap_address.ip4.bytes);
+        try std.testing.expectEqual(@as(u16, 443), endpoints[1].doh.bootstrap_address.getPort());
+        try std.testing.expectEqual(@as(u16, 8443), endpoints[2].doh.bootstrap_address.getPort());
+        break :blk try toDocument(arena.allocator(), &original);
+    };
+    const json = try std.json.Stringify.valueAlloc(arena.allocator(), canonical, .{
+        .emit_null_optional_fields = false,
+    });
+    var restored = try parse(allocator, json, ".", &diagnostic);
+    defer restored.deinit();
+    var expected = try parse(allocator, encrypted_json, ".", &diagnostic);
+    defer expected.deinit();
+    for (restored.upstream_endpoints, expected.upstream_endpoints) |actual, endpoint| {
+        try std.testing.expect(actual.eql(endpoint));
+    }
+    const dot = expected.upstream_endpoints[0];
+    const doh = expected.upstream_endpoints[1];
+    try std.testing.expect(!dot.eql(doh));
+    var changed = dot;
+    changed.dot.tls_name = "other.example";
+    try std.testing.expect(!dot.eql(changed));
+    changed = doh;
+    changed.doh.url = "https://dns.example/other";
+    try std.testing.expect(!doh.eql(changed));
+    changed = doh;
+    changed.doh.bootstrap_address.ip4.port = 8443;
+    try std.testing.expect(!doh.eql(changed));
+}
+
+test "upstream transport fields must match the transport and cannot be null" {
+    const cases = .{
+        \\{"address":"1.1.1.1","transport":"https"}
+        ,
+        \\{"address":"1.1.1.1","transport":null}
+        ,
+        \\{"address":"1.1.1.1","tls_name":"dns.example"}
+        ,
+        \\{"address":"1.1.1.1","url":"https://dns.example"}
+        ,
+        \\{"address":"1.1.1.1","bootstrap_address":"1.1.1.1"}
+        ,
+        \\{"address":"1.1.1.1","url":null}
+        ,
+        \\{"transport":"dot","address":"1.1.1.1"}
+        ,
+        \\{"transport":"dot","address":"::1","tls_name":"dns.example"}
+        ,
+        \\{"transport":"dot","address":"1.1.1.1","tls_name":"1.1.1.1"}
+        ,
+        \\{"transport":"dot","address":"1.1.1.1","tls_name":"*.example"}
+        ,
+        \\{"transport":"dot","address":"1.1.1.1","tls_name":"dns.example","url":"https://dns.example"}
+        ,
+        \\{"transport":"dot","address":"1.1.1.1","tls_name":"dns.example","bootstrap_address":"1.1.1.1"}
+        ,
+        \\{"transport":"doh","url":"https://dns.example"}
+        ,
+        \\{"transport":"doh","bootstrap_address":"1.1.1.1"}
+        ,
+        \\{"transport":"doh","url":"https://dns.example","bootstrap_address":"dns.example"}
+        ,
+        \\{"transport":"doh","url":"https://dns.example","bootstrap_address":"1.1.1.1","address":"1.1.1.1"}
+        ,
+        \\{"transport":"doh","url":"https://dns.example","bootstrap_address":"1.1.1.1","port":443}
+        ,
+        \\{"transport":"doh","url":"https://dns.example","bootstrap_address":"1.1.1.1","tls_name":"dns.example"}
+        ,
+    };
+    inline for (cases) |server| try expectInvalid(upstream_json_prefix ++ "[" ++ server ++ "]}}");
+}
+
+test "mixed plaintext and encrypted upstreams are rejected in either order" {
+    const plain = "{\"address\":\"1.1.1.1\"}";
+    const dot = "{\"transport\":\"dot\",\"address\":\"1.1.1.1\",\"tls_name\":\"dns.example\"}";
+    const doh = "{\"transport\":\"doh\",\"url\":\"https://dns.example\",\"bootstrap_address\":\"1.1.1.1\"}";
+    try expectInvalid(upstream_json_prefix ++ "[" ++ plain ++ "," ++ dot ++ "]}}");
+    try expectInvalid(upstream_json_prefix ++ "[" ++ doh ++ "," ++ plain ++ "]}}");
+}
+
+test "constructed DoH servers reject unsafe or ambiguous URLs before serialization" {
+    var servers = [_]Document.UpstreamServer{.{
+        .transport = .doh,
+        .bootstrap_address = "192.0.2.1",
+    }};
+    const document: Document = .{
+        .schema_version = 2,
+        .api = .{ .enabled = false },
+        .ui = .{ .enabled = false },
+        .upstream = .{ .servers = &servers },
+    };
+    const urls = [_][]const u8{
+        "http://dns.example/dns-query",
+        "https:/dns.example/dns-query",
+        "https:///dns-query",
+        "https://dns.example./path#",
+        "https://user:password@dns.example/path",
+        "https://@dns.example",
+        "https://192.0.2.1/path",
+        "https://[::1]/path",
+        "https://%64ns.example/path",
+        "https://dns..example/path",
+        "https://dns.example:/path",
+        "https://dns.example:0/path",
+        "https://dns.example:+443/path",
+        "https://dns.example:4_43/path",
+        "https://dns.example:65536/path",
+        "https://dns.example/a b",
+        "https://dns.example/a\\b",
+        "https://dns.example/a\x00b",
+        "https://dns.example/a\r\nb",
+        "https://dns.example/a\x7fb",
+        "https://dns.example/caf\xc3\xa9",
+        "https://dns.example/%gg",
+        "https://dns.example/%0",
+        "https://dns.example/%0d%0a",
+    };
+    var diagnostic: Diagnostic = .{};
+    for (urls) |url| {
+        servers[0].url = url;
+        try std.testing.expectError(error.InvalidConfig, fromDocument(std.testing.allocator, &document, ".", &diagnostic));
+        try std.testing.expect(std.mem.startsWith(u8, diagnostic.text(), "upstream.servers[0].url:"));
+    }
 }
 
 test "unified configuration owns explicit filtering and loads paths relative to its file" {
@@ -759,15 +1060,15 @@ test "runtime snapshots independently own data from an editable document" {
     }
     defer first.deinit();
     defer second.deinit();
-    try std.testing.expectEqual([4]u8{ 1, 1, 1, 1 }, first.upstream_addresses[0].ip4.bytes);
+    try std.testing.expectEqual([4]u8{ 1, 1, 1, 1 }, first.upstream_endpoints[0].plain.ip4.bytes);
     try std.testing.expectEqual(@as(u32, 3000), first.upstream_timeout_ms);
     try std.testing.expectEqualStrings("blocked.example", first.definitions.blocks.items[0]);
     try std.testing.expectEqualStrings("Owned name", first.definitions.sources.items[0].name.?);
     try std.testing.expectEqualStrings("missing.txt", first.definitions.sources.items[0].source.value);
     try std.testing.expectEqualStrings("allowed.example", first.definitions.allows.items[0]);
     try std.testing.expectEqualStrings("first-directory", first.base_dir);
-    try std.testing.expectEqual([4]u8{ 8, 8, 8, 8 }, second.upstream_addresses[0].ip4.bytes);
-    try std.testing.expectEqual(@as(u16, 5353), second.upstream_addresses[0].ip4.port);
+    try std.testing.expectEqual([4]u8{ 8, 8, 8, 8 }, second.upstream_endpoints[0].plain.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 5353), second.upstream_endpoints[0].plain.ip4.port);
     try std.testing.expectEqual(@as(u32, 5000), second.upstream_timeout_ms);
     try std.testing.expectEqualStrings("changed.example", second.definitions.blocks.items[0]);
     try std.testing.expectEqual(@as(usize, 0), second.definitions.sources.items.len);
@@ -1051,6 +1352,7 @@ test "canonical document round trip retains normalized records rules and managed
     const json = try std.json.Stringify.valueAlloc(arena.allocator(), canonical, .{ .emit_null_optional_fields = false });
     var round_trip = try parse(allocator, json, "config", &diagnostic);
     defer round_trip.deinit();
+    try std.testing.expect(settings.upstream_endpoints[0].eql(round_trip.upstream_endpoints[0]));
     try std.testing.expect(round_trip.definitions.sources.items[0].api_managed);
     try std.testing.expectEqualStrings("one.txt", round_trip.definitions.sources.items[0].source.value);
     try std.testing.expectEqualStrings("config/lists", round_trip.definitions.sources.items[0].access.file_root.?);

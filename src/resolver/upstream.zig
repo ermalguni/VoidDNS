@@ -3,21 +3,35 @@ const Io = std.Io;
 const net = Io.net;
 const message = @import("../dns/message.zig");
 const decode = @import("../dns/decode.zig");
+const Endpoint = @import("../config/config.zig").UpstreamEndpoint;
+const encrypted = @import("encrypted.zig");
 const log = std.log.scoped(.upstream);
 
 const automatic_port: u16 = 0;
 
-/// Borrows the active configuration's address list; guarded by Worker.mutex.
+/// Borrows the active configuration's endpoints; guarded by Worker.mutex.
 pub const Pool = struct {
-    addresses: []const net.IpAddress,
+    allocator: std.mem.Allocator,
+    endpoints: []const Endpoint,
+    clients: []?std.http.Client,
     response_timeout: Io.Clock.Duration,
     next_index: usize = 0,
 
-    pub fn init(addresses: []const net.IpAddress, timeout_ms: u32) !Pool {
-        if (addresses.len == 0) return error.NoUpstreams;
+    pub fn init(allocator: std.mem.Allocator, endpoints: []const Endpoint, timeout_ms: u32) !Pool {
+        if (endpoints.len == 0) return error.NoUpstreams;
         if (timeout_ms == 0) return error.InvalidTimeout;
+        const plaintext = endpoints[0] == .plain;
+        for (endpoints) |endpoint| {
+            if ((endpoint == .plain) != plaintext) return error.MixedUpstreamTransports;
+        }
+        // HTTP's connection key does not include the bootstrap IP. Endpoint-local
+        // pools cannot share sockets even when TLS identities and ports match.
+        const clients: []?std.http.Client = if (plaintext) &.{} else try allocator.alloc(?std.http.Client, endpoints.len);
+        @memset(clients, null);
         return .{
-            .addresses = addresses,
+            .allocator = allocator,
+            .endpoints = endpoints,
+            .clients = clients,
             .response_timeout = .{
                 .raw = .fromMilliseconds(timeout_ms),
                 .clock = .awake,
@@ -25,12 +39,32 @@ pub const Pool = struct {
         };
     }
 
+    pub fn deinit(self: *Pool) void {
+        for (self.clients) |*slot| if (slot.*) |*client| client.deinit();
+        self.allocator.free(self.clients);
+        self.* = undefined;
+    }
+
     pub fn forward(self: *Pool, io: Io, query: []const u8, buffer: []u8) ![]const u8 {
-        const address = self.addresses[self.next_index];
-        // Advance even if the exchange fails; TCP fallback keeps this resolver.
+        const index = self.next_index;
+        const endpoint = self.endpoints[index];
+        // Advance even on failure. Only plain UDP can fall back to plain TCP.
         self.next_index += 1;
-        if (self.next_index == self.addresses.len) self.next_index = 0;
-        return exchange(io, address, self.response_timeout, query, buffer);
+        if (self.next_index == self.endpoints.len) self.next_index = 0;
+        if (endpoint == .plain)
+            return exchange(io, endpoint.plain, self.response_timeout, query, buffer);
+
+        const slot = &self.clients[index];
+        if (slot.* == null) slot.* = .{
+            .allocator = self.allocator,
+            .io = io,
+            .connection_pool = .{ .free_size = 1 },
+        };
+        const timeout: Io.Timeout = .{ .deadline = Io.Clock.Timestamp.fromNow(io, self.response_timeout) };
+        return timedExchange(io, timeout, encrypted.exchange, .{ &slot.*.?, endpoint, query, buffer }) catch |err| {
+            if (err != error.Canceled) log.warn("{s} forwarding failed: {s}", .{ @tagName(endpoint), @errorName(err) });
+            return err;
+        };
     }
 };
 
@@ -132,6 +166,10 @@ fn exchangeTcp(
     query_id: u16,
 ) ![]const u8 {
     if (timeout == .none) return exchangeTcpOwned(io, upstream, timeout, query, buffer, query_id);
+    return timedExchange(io, timeout, exchangeTcpOwned, .{ io, upstream, timeout, query, buffer, query_id });
+}
+
+fn timedExchange(io: Io, timeout: Io.Timeout, comptime run: anytype, args: std.meta.ArgsTuple(@TypeOf(run))) ![]const u8 {
     // Zig 0.17.1's threaded backend does not implement ConnectOptions.timeout.
     // Race the entire owned exchange so cancellation closes even a connection
     // that completes concurrently with the deadline; no socket escapes a task.
@@ -139,7 +177,7 @@ fn exchangeTcp(
     var results: [2]Result = undefined;
     var race: Io.Select(Result) = .init(io, &results);
     defer race.cancelDiscard();
-    try race.concurrent(.response, exchangeTcpOwned, .{ io, upstream, timeout, query, buffer, query_id });
+    try race.concurrent(.response, run, args);
     try race.concurrent(.expired, Io.Timeout.sleep, .{ timeout, io });
     return switch (try race.await()) {
         .response => |response| response,
@@ -201,11 +239,9 @@ fn writeAll(io: Io, stream: net.Stream, bytes: []const u8, timeout: Io.Timeout) 
 }
 
 test "pool requires upstreams and a positive response timeout" {
-    const addresses = [_]net.IpAddress{
-        try net.IpAddress.parseIp4("192.0.2.1", 53),
-    };
-    try std.testing.expectError(error.NoUpstreams, Pool.init(&.{}, 3000));
-    try std.testing.expectError(error.InvalidTimeout, Pool.init(&addresses, 0));
+    const endpoints = [_]Endpoint{.{ .plain = try net.IpAddress.parseIp4("192.0.2.1", 53) }};
+    try std.testing.expectError(error.NoUpstreams, Pool.init(std.testing.allocator, &.{}, 3000));
+    try std.testing.expectError(error.InvalidTimeout, Pool.init(std.testing.allocator, &endpoints, 0));
 }
 
 const test_query = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" ++
@@ -269,8 +305,12 @@ test "UDP TC retries the selected server over TCP with aliased query and maximal
     const peer: TestPeer = .{ .server = &server, .udp = udp, .response = &response };
     var task = try io.concurrent(TestPeer.run, .{ &peer, io });
     defer task.cancel(io) catch {};
-    const addresses = [_]net.IpAddress{ server.socket.address, try net.IpAddress.parseIp4("192.0.2.1", 53) };
-    var pool = try Pool.init(&addresses, 3000);
+    const endpoints = [_]Endpoint{
+        .{ .plain = server.socket.address },
+        .{ .plain = try net.IpAddress.parseIp4("192.0.2.1", 53) },
+    };
+    var pool = try Pool.init(std.testing.allocator, &endpoints, 3000);
+    defer pool.deinit();
     var buffer: [message.packet_capacity]u8 = undefined;
     @memcpy(buffer[0..test_query.len], test_query);
     const received = try pool.forward(io, buffer[0..test_query.len], &buffer);
@@ -315,8 +355,12 @@ test "UDP and TCP fallback share a total deadline" {
     defer task.cancel(io) catch {};
     var buffer: [512]u8 = undefined;
     try std.testing.expectError(error.Timeout, exchangeResponse(
-        io, server.socket.address, .{ .raw = .fromMilliseconds(200), .clock = .awake },
-        test_query, &buffer, decode.id(test_query),
+        io,
+        server.socket.address,
+        .{ .raw = .fromMilliseconds(200), .clock = .awake },
+        test_query,
+        &buffer,
+        decode.id(test_query),
     ));
 }
 
@@ -364,8 +408,9 @@ test "maximal DNS queries use TCP without an impossible IPv4 UDP datagram" {
     defer task.cancel(io) catch {};
     var packet: [message.packet_capacity]u8 = @splat(0xa5);
     @memcpy(packet[0..test_query.len], test_query);
-    const addresses = [_]net.IpAddress{server.socket.address};
-    var pool = try Pool.init(&addresses, 3000);
+    const endpoints = [_]Endpoint{.{ .plain = server.socket.address }};
+    var pool = try Pool.init(std.testing.allocator, &endpoints, 3000);
+    defer pool.deinit();
     const response = try pool.forward(io, &packet, &packet);
     try std.testing.expectEqualSlices(u8, "\x12\x34\x81\x80\x00\x00\x00\x00\x00\x00\x00\x00", response);
     try task.await(io);

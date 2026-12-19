@@ -14,8 +14,11 @@
   },
   "upstream": {
     "servers": [
-      { "address": "1.1.1.1", "port": 53 },
-      { "address": "8.8.8.8", "port": 53 }
+      {
+        "transport": "doh",
+        "url": "https://cloudflare-dns.com/dns-query",
+        "bootstrap_address": "1.1.1.1"
+      }
     ],
     "timeout_ms": 3000
   },

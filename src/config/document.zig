@@ -6,6 +6,15 @@ const RefreshPolicy = @import("../blocklist/refresh.zig").Policy;
 /// JSON-shaped editable data. A parsed document owns its strings and arrays;
 /// constructed documents may borrow data until converted with fromDocument.
 pub const Document = struct {
+    pub const UpstreamServer = struct {
+        transport: enum { plain, dot, doh } = .plain,
+        address: ?[]const u8 = null,
+        port: ?u16 = null,
+        tls_name: ?[]const u8 = null,
+        url: ?[]const u8 = null,
+        bootstrap_address: ?[]const u8 = null,
+    };
+
     schema_version: u32,
     api: struct {
         enabled: bool = true,
@@ -26,10 +35,7 @@ pub const Document = struct {
         tcp: config.Config.Tcp = .{},
     } = .{},
     upstream: struct {
-        servers: []const struct {
-            address: []const u8,
-            port: u16 = 53,
-        },
+        servers: []const UpstreamServer,
         timeout_ms: u32 = 3000,
     },
     cache: struct {
@@ -58,6 +64,11 @@ pub const Document = struct {
 /// Decode without borrowing the input. Semantic validation belongs to
 /// config.fromDocument, including for documents constructed directly in Zig.
 pub fn parse(allocator: std.mem.Allocator, contents: []const u8, diagnostic: *config.Diagnostic) !std.json.Parsed(Document) {
+    return parseConfigShape(Document, allocator, contents, diagnostic);
+}
+
+/// Settings replacement uses the same token contract as the full document.
+pub fn parseConfigShape(comptime T: type, allocator: std.mem.Allocator, contents: []const u8, diagnostic: *config.Diagnostic) !std.json.Parsed(T) {
     diagnostic.* = .{};
     if (contents.len > config.max_file_size) {
         diagnostic.set("configuration file exceeds the 1 MiB limit", .{});
@@ -69,7 +80,7 @@ pub fn parse(allocator: std.mem.Allocator, contents: []const u8, diagnostic: *co
     var location: std.json.Diagnostics = .{};
     scanner.enableDiagnostics(&location);
     var contract: Contract = .{ .scanner = &scanner, .allocator = allocator, .diagnostic = diagnostic };
-    contract.check(Document, "") catch |err| {
+    contract.check(T, "") catch |err| {
         if (err == error.OutOfMemory or err == error.InvalidConfig) return err;
         diagnostic.set("JSON at line {d}, column {d}: {s}", .{ location.getLine(), location.getColumn(), @errorName(err) });
         return error.InvalidJson;
@@ -88,7 +99,7 @@ pub fn parse(allocator: std.mem.Allocator, contents: []const u8, diagnostic: *co
     defer typed_scanner.deinit();
     location = .{};
     typed_scanner.enableDiagnostics(&location);
-    return std.json.parseFromTokenSource(Document, allocator, &typed_scanner, .{
+    return std.json.parseFromTokenSource(T, allocator, &typed_scanner, .{
         .allocate = .alloc_always,
         .duplicate_field_behavior = .@"error",
         .ignore_unknown_fields = false,
