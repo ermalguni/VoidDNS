@@ -122,6 +122,44 @@ pub const Store = struct {
             }
         }
 
+        pub const SnapshotMeta = struct {
+            last_success_at_ms: i64,
+            version: [32]u8,
+            domain_count: usize,
+            match_kind: Source.MatchKind,
+        };
+
+        /// Read only list-level snapshot metadata without loading domain rows.
+        pub fn loadMeta(self: *Transaction, allocator: std.mem.Allocator, id: []const u8, fingerprint: []const u8) !?SnapshotMeta {
+            const db = &self.store.db;
+            const Row = struct {
+                last_success_at_ms: i64,
+                version: []const u8,
+                domain_count: usize,
+                match_kind: []const u8,
+            };
+            const row = try db.oneAlloc(
+                Row,
+                allocator,
+                "SELECT last_success_at_ms,version,domain_count,match_kind FROM lists WHERE id=? AND kind='block' AND fingerprint=?",
+                .{},
+                .{ id, fingerprint },
+            ) orelse return null;
+            defer allocator.free(row.version);
+            defer allocator.free(row.match_kind);
+            if (row.version.len != 32) return error.InvalidSnapshotVersion;
+            const match_kind = std.meta.stringToEnum(Source.MatchKind, row.match_kind) orelse
+                return error.InvalidSnapshotMatchKind;
+            var content_version: [32]u8 = undefined;
+            @memcpy(&content_version, row.version);
+            return .{
+                .last_success_at_ms = row.last_success_at_ms,
+                .version = content_version,
+                .domain_count = row.domain_count,
+                .match_kind = match_kind,
+            };
+        }
+
         /// Even successful fetches are published from these persisted rows, not
         /// from the parser's temporary object. Empty snapshots are real rows.
         pub fn load(self: *Transaction, allocator: std.mem.Allocator, id: []const u8, fingerprint: []const u8) !?Snapshot {

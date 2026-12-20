@@ -397,10 +397,17 @@ test "startup preserves enabled definitions across unavailable imports and recov
     defer settings.deinit();
     var state = try manager.prepareStartupState(io, &settings, &diagnostic);
     defer state.deinit();
-    try std.testing.expect(state.lists.contains("healthy.test"));
-    try std.testing.expect(!state.lists.contains("partial.test"));
+    // Cold startup does not fetch sources synchronously; explicit rules and local
+    // records are available immediately while snapshots populate via refresh.
+    try std.testing.expect(!state.lists.contains("healthy.test"));
     try std.testing.expect(state.domains.isBlocked("explicit.test"));
     try std.testing.expect(state.domains.isAllowed("allowed.test"));
+    var initial_plan = try state.lists.prepare(io, settings.definitions.sources.items, settings.base_dir, .all);
+    defer initial_plan.deinit();
+    try initial_plan.reserve(&state.lists);
+    initial_plan.commit(&state.lists);
+    try std.testing.expect(state.lists.contains("healthy.test"));
+    try std.testing.expect(!state.lists.contains("partial.test"));
     var saved = try manager.load(io, &diagnostic);
     defer saved.deinit();
     for (saved.definitions.sources.items, settings.definitions.sources.items) |persisted, active| {
@@ -411,10 +418,16 @@ test "startup preserves enabled definitions across unavailable imports and recov
     }
     try std.testing.expectEqualStrings("local.test", saved.records[0].name);
     try std.testing.expectEqual([4]u8{ 192, 0, 2, 1 }, saved.records[0].addresses.a[0]);
-    // A repaired enabled source recovers automatically on the next startup.
+    // A warm restart restores saved SQLite snapshots without source I/O, and
+    // a repaired enabled source recovers on its next refresh.
+    try tmp.dir.deleteFile(io, "good.txt");
     try tmp.dir.writeFile(io, .{ .sub_path = "bad.txt", .data = "repaired.test\n" });
     var restarted = try manager.prepareStartupState(io, &saved, &diagnostic);
     defer restarted.deinit();
-    try std.testing.expect(restarted.lists.contains("repaired.test"));
     try std.testing.expect(restarted.lists.contains("healthy.test"));
+    var repair_plan = try restarted.lists.prepare(io, saved.definitions.sources.items, saved.base_dir, .{ .one = "bad" });
+    defer repair_plan.deinit();
+    try repair_plan.reserve(&restarted.lists);
+    repair_plan.commit(&restarted.lists);
+    try std.testing.expect(restarted.lists.contains("repaired.test"));
 }

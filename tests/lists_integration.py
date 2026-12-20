@@ -142,6 +142,7 @@ def run():
 
         try:
             start()
+            mutate("/blocklists/refresh")
             assert source("first")["status"]["state"] == "active"
             assert source("missing")["status"]["state"] == "unavailable"
             # Refresh configuration exists only at blocks.refresh, never on a source.
@@ -267,13 +268,16 @@ def run():
             start()
             with sqlite3.connect(lists) as db:
                 assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+            # Warm restart serves migrated SQLite snapshots immediately without source I/O.
             health = source("first")["status"]
-            assert health["state"] == "degraded" and health["domain_count"] == 3 and health["last_error"]
+            assert health["state"] == "active" and health["domain_count"] == 3
             assert blocked("first.test") and blocked("second.test")
-            degraded = matches("common.test")
-            assert [s["status"]["state"] for s in degraded["sources"]] == ["degraded", "degraded"]
             assert browse()["snapshot"]["active"] and browse(query="snapshot=saved")["snapshot"]["active"]
             mutate("/blocklists/refresh")
+            health = source("first")["status"]
+            assert health["state"] == "degraded" and health["domain_count"] == 3 and health["last_error"]
+            degraded = matches("common.test")
+            assert [s["status"]["state"] for s in degraded["sources"]] == ["degraded", "degraded"]
             assert blocked("common.test")
             first.write_text("")
             mutate("/blocklists/first/refresh")
@@ -317,9 +321,9 @@ def run():
                     time.sleep(0.05)
                 raise AssertionError(("scheduled refresh timeout", current))
 
-            initial = source("first")["status"]
-            assert initial["snapshot_domain_count"] == 1 and initial["active_domain_count"] == 0
-            assert initial["next_refresh_at_ms"] and initial["last_attempt_at_ms"]
+            initial = await_source(lambda status: status["snapshot_domain_count"] == 1 and status["last_attempt_at_ms"] is not None)
+            assert initial["active_domain_count"] == 0
+            assert initial["next_refresh_at_ms"]
             first.write_text("scheduled-new.test\nshared.test\n")
             updated = await_source(lambda s: s["snapshot_domain_count"] == 2)
             assert updated["last_success_at_ms"] > initial["last_success_at_ms"]
@@ -376,6 +380,7 @@ def run():
             saved["upstream"] = {"servers": [{"address": "127.0.0.1", "port": upstream.server_address[1]}], "timeout_ms": 1000}
             config.write_text(json.dumps(saved))
             start()
+            mutate("/blocklists/first/refresh")
             assert not blocked("child.parent.test")
             mutate("/blocklists", "POST", {
                 "id": "suffix", "source": {"kind": "file", "value": "suffix.txt"},
@@ -417,9 +422,12 @@ def run():
             stop()
             suffix.unlink()
             start()
-            assert source("suffix")["status"]["state"] == "degraded"
+            assert source("suffix")["status"]["state"] == "active"
             assert blocked("child.parent.test")
             assert browse("suffix", "snapshot=saved")["snapshot"]["match_kind"] == "suffix"
+            mutate("/blocklists/suffix/refresh")
+            assert source("suffix")["status"]["state"] == "degraded"
+            assert blocked("child.parent.test")
             # Disabling removes only suffix contributions; exact rows still work.
             suffix_definition = {
                 "id": "suffix", "enabled": False,
@@ -470,6 +478,7 @@ def run():
             }
             config.write_text(json.dumps(saved))
             start()
+            mutate("/blocklists/refresh")
 
             def preview(id="suffix", enabled=False, window=None):
                 path = f"/blocklists/{id}/preview?enabled={str(enabled).lower()}"

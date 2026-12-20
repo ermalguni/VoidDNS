@@ -9,10 +9,7 @@ pub fn build(allocator: std.mem.Allocator, io: std.Io, definitions: *const Defin
     errdefer state.deinit();
     state.lists.store = store;
     for (definitions.blocks.items) |domain| try state.domains.block(domain);
-    for (definitions.sources.items) |source| {
-        try source.validate();
-        try state.lists.add(io, source, base_dir);
-    }
+    try state.lists.loadStartup(io, definitions.sources.items, base_dir);
     for (definitions.allows.items) |domain| try state.domains.allow(domain);
     return state;
 }

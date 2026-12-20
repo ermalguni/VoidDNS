@@ -191,19 +191,29 @@ pub const Service = struct {
     }
 
     /// Returns a borrowed ID only when its earliest monotonic deadline is due.
+    /// Enabled due sources take precedence over disabled ones so cold starts
+    /// activate DNS blocking before refreshing disabled preview snapshots.
     pub fn nextDue(self: *const Service, io: std.Io) ?[]const u8 {
         const now = std.Io.Clock.awake.now(io).toMilliseconds();
         var earliest: ?i64 = null;
+        var best_enabled = false;
         var id: ?[]const u8 = null;
         var entries = self.sources.valueIterator();
         while (entries.next()) |entry| {
             if (entry.health.refreshing) continue;
             const due = entry.next_due_ms orelse continue;
             if (due > now) continue;
-            if (earliest == null or due < earliest.? or
-                (due == earliest.? and std.mem.lessThan(u8, entry.source.id, id.?)))
-            {
+            const better = if (id == null)
+                true
+            else if (entry.source.enabled != best_enabled)
+                entry.source.enabled
+            else if (due != earliest.?)
+                due < earliest.?
+            else
+                std.mem.lessThan(u8, entry.source.id, id.?);
+            if (better) {
                 earliest = due;
+                best_enabled = entry.source.enabled;
                 id = entry.source.id;
             }
         }
@@ -268,12 +278,12 @@ pub const Service = struct {
             entropy_value,
         ) * std.time.ms_per_s);
         const real_now = std.Io.Clock.real.now(io).toMilliseconds();
-        // Import completion can precede schedule initialization at startup.
-        const elapsed = if (entry.health.last_completed_at_ms) |completed|
-            @max(0, real_now -| completed)
-        else
-            0;
-        const remaining = @max(0, delay_ms -| elapsed);
+        // Missing startup snapshots have never completed an import and are due
+        // immediately so the background scheduler populates them after bind.
+        const remaining: i64 = if (entry.health.last_completed_at_ms) |completed| blk: {
+            const elapsed = @max(0, real_now -| completed);
+            break :blk @max(0, delay_ms -| elapsed);
+        } else 0;
         entry.next_due_ms = std.Io.Clock.awake.now(io).toMilliseconds() +| remaining;
         entry.health.next_refresh_at_ms = real_now +| remaining;
     }
@@ -433,6 +443,81 @@ pub const Service = struct {
         var digest: [32]u8 = undefined;
         hasher.final(&digest);
         return std.fmt.bytesToHex(digest, .lower);
+    }
+
+    /// Warm-start from durable snapshots without network or file source I/O.
+    /// Enabled sources load saved memberships into RAM; disabled sources read
+    /// only list metadata. Missing or stale snapshots are refreshed in the
+    /// background after listeners bind.
+    pub fn loadStartup(self: *Service, io: std.Io, definitions: []const Source, base_dir: []const u8) !void {
+        const store = self.store orelse {
+            for (definitions) |source| try self.add(io, source, base_dir);
+            return;
+        };
+        const resolved_base = if (definitions.len != 0)
+            try std.Io.Dir.cwd().realPathFileAlloc(io, base_dir, self.allocator)
+        else
+            null;
+        defer if (resolved_base) |path| self.allocator.free(path);
+
+        var tx = try store.begin();
+        defer tx.deinit();
+
+        for (definitions) |source| {
+            try source.validate();
+            if (self.sources.contains(source.id)) return error.DuplicateSourceId;
+            var owned = try source.clone(self.allocator);
+            errdefer owned.deinit(self.allocator);
+            try self.sources.ensureUnusedCapacity(self.allocator, 1);
+
+            const key = fingerprint(owned, resolved_base.?);
+            var snapshot: Index.Snapshot = undefined;
+            var status: Health = .{ .state = .unavailable };
+            var version: ?[32]u8 = null;
+
+            if (owned.enabled) {
+                if (try tx.load(self.allocator, owned.id, &key)) |saved_val| {
+                    var saved = saved_val;
+                    defer saved.names.deinit();
+                    const count = saved.names.entries.count();
+                    snapshot = try self.index.acquire(&saved.names);
+                    version = saved.version;
+                    status = .{
+                        .state = .active,
+                        .last_success_at_ms = saved.last_success_at_ms,
+                        .last_completed_at_ms = saved.last_success_at_ms,
+                        .domain_count = count,
+                        .snapshot_domain_count = count,
+                        .active_domain_count = count,
+                    };
+                } else {
+                    snapshot = try self.allocator.alloc([]const u8, 0);
+                }
+            } else {
+                snapshot = try self.allocator.alloc([]const u8, 0);
+                if (try tx.loadMeta(self.allocator, owned.id, &key)) |meta| {
+                    version = meta.version;
+                    status = .{
+                        .state = .active,
+                        .last_success_at_ms = meta.last_success_at_ms,
+                        .last_completed_at_ms = meta.last_success_at_ms,
+                        .snapshot_domain_count = meta.domain_count,
+                    };
+                }
+            }
+            errdefer self.index.release(snapshot, owned.matchKind());
+
+            self.sources.putAssumeCapacityNoClobber(owned.id, .{
+                .source = owned,
+                .snapshot = snapshot,
+                .health = status,
+                .fingerprint = key,
+                .version = version,
+                .active_last_success_at_ms = if (owned.enabled) status.last_success_at_ms else null,
+            });
+            self.generation +%= 1;
+            self.report("loaded", owned, snapshot.len);
+        }
     }
 
     /// Definitions and snapshots are owned, including disabled definitions.
@@ -1629,4 +1714,58 @@ test "durable suffix snapshots retain semantics across restarts and disabled imp
     try std.testing.expect(service.health(source.id).?.state == .unavailable);
     try std.testing.expect(!service.contains("example.org"));
     try std.testing.expectEqual(@as(u32, 0), service.index.suffix_entries.count());
+}
+
+test "loadStartup warm-loads SQLite snapshots without source IO and prioritizes missing enabled sources" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const base = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/lists.db", .{base}, 0);
+    defer allocator.free(path);
+    try temporary.dir.writeFile(io, .{ .sub_path = "enabled.txt", .data = "blocked.test\n" });
+    try temporary.dir.writeFile(io, .{ .sub_path = "disabled.txt", .data = "saved-only.test\n" });
+    const enabled_src: Source = .{ .id = "warm-enabled", .source = .{ .kind = .file, .value = "enabled.txt" }, .format = .domains };
+    const disabled_src: Source = .{ .id = "warm-disabled", .enabled = false, .source = .{ .kind = .file, .value = "disabled.txt" }, .format = .domains };
+    {
+        var store = try Store.init(allocator, io, path);
+        defer store.deinit();
+        var seed = Service.init(allocator);
+        defer seed.deinit();
+        seed.store = &store;
+        try seed.add(io, enabled_src, base);
+        try seed.add(io, disabled_src, base);
+    }
+    // Remove backing files to prove loadStartup performs no source I/O.
+    try temporary.dir.deleteFile(io, "enabled.txt");
+    try temporary.dir.deleteFile(io, "disabled.txt");
+
+    var store = try Store.init(allocator, io, path);
+    defer store.deinit();
+    var service = Service.init(allocator);
+    defer service.deinit();
+    service.store = &store;
+
+    const cold_disabled: Source = .{ .id = "aaa-cold-disabled", .enabled = false, .source = .{ .kind = .file, .value = "missing.txt" }, .format = .domains };
+    const cold_enabled: Source = .{ .id = "zzz-cold-enabled", .source = .{ .kind = .file, .value = "missing.txt" }, .format = .domains };
+    try service.loadStartup(io, &.{ enabled_src, disabled_src, cold_disabled, cold_enabled }, base);
+
+    try std.testing.expect(service.contains("blocked.test"));
+    try std.testing.expect(!service.contains("saved-only.test"));
+    try std.testing.expectEqual(@as(usize, 1), service.health("warm-enabled").?.active_domain_count);
+    try std.testing.expectEqual(@as(usize, 1), service.health("warm-disabled").?.snapshot_domain_count);
+    try std.testing.expectEqual(@as(usize, 0), service.health("warm-disabled").?.active_domain_count);
+    try std.testing.expect(service.health("zzz-cold-enabled").?.state == .unavailable);
+    try std.testing.expect(service.health("aaa-cold-disabled").?.state == .unavailable);
+
+    // Warm snapshots wait for their interval; missing snapshots are due now,
+    // with enabled sources prioritized over lexicographically earlier disabled ones.
+    service.initializeSchedules(io, .{ .enabled = true, .interval_seconds = 3600, .jitter_percent = 0 });
+    try std.testing.expectEqualStrings("zzz-cold-enabled", service.nextDue(io).?);
+    service.beginRefresh(io, .{ .one = "zzz-cold-enabled" });
+    try std.testing.expectEqualStrings("aaa-cold-disabled", service.nextDue(io).?);
+    service.beginRefresh(io, .{ .one = "aaa-cold-disabled" });
+    try std.testing.expectEqual(@as(?[]const u8, null), service.nextDue(io));
 }
